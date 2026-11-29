@@ -11,6 +11,7 @@ import threading
 import time
 
 import home_tools
+import requests
 
 MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/@+\-]{0,159}$")
 POLL_SECONDS = 30
@@ -61,17 +62,55 @@ class HomeModelControl:
                             slot, model, rev = data.get("route"), data.get("model"), data.get("revision")
                             if type(rev) is int and 0 <= rev <= 2**31-1 and (
                                 (slot == "default" and model == "") or
-                                (slot in inventory and isinstance(model, str) and MODEL_ID.fullmatch(model))
+                                ((slot in inventory or (isinstance(slot, str) and slot.startswith("home:"))) and isinstance(model, str) and MODEL_ID.fullmatch(model))
                             ):
                                 self._selection = (slot, model, rev)
                     except Exception:
                         pass  # home unavailable; never log keys or request body
             finally:
                 self._lock.release()
-        slot, model, _ = self._selection
+        slot, model, revision = self._selection
         if slot == "default":
             return routes
+        if slot.startswith("home:"):
+            return ((slot, HOME_BASE, str(revision), "openai", (model,)),)
         return tuple((s, base, key, protocol, (model,)) for s, base, key, protocol, _ in routes if s == slot)
 
 
 CONTROL = HomeModelControl()
+HOME_BASE = "home-model://selected"
+
+
+def post(url, *, headers, json, timeout, **kwargs):
+    """Existing direct routes remain unchanged; shared routes send only chat
+    payload and revision to home, never receive the relay's API key."""
+    if url != HOME_BASE + "/chat/completions":
+        return requests.post(url, headers=headers, json=json, timeout=timeout, **kwargs)
+    if not home_tools.enabled():
+        raise RuntimeError("home bridge unavailable")
+    import json as codec
+    base = home_tools._env("AIONSHOME_URL").rstrip("/")
+    if not base.startswith("https://"):
+        raise RuntimeError("home bridge requires HTTPS")
+    revision = int(headers.get("Authorization", "").removeprefix("Bearer "))
+    body = {"revision": revision, "model": json["model"], "messages": json["messages"],
+            "max_tokens": json["max_tokens"]}
+    payload = codec.dumps(body, ensure_ascii=False).encode("utf-8")
+    if len(payload) > 12 * 1024 * 1024:
+        raise RuntimeError("home chat request too large")
+    bridge_headers = {
+        "Authorization": "Bearer " + home_tools._env("AIONSHOME_OUTING_KEY"),
+        "CF-Access-Client-Id": home_tools._env("CF_ACCESS_CLIENT_ID"),
+        "CF-Access-Client-Secret": home_tools._env("CF_ACCESS_CLIENT_SECRET"),
+        "Accept-Encoding": "identity",
+    }
+    status, raw = home_tools._post(base + "/api/outing/tg-group/model-completion",
+                                   payload, bridge_headers, time.monotonic() + 45)
+    if status == 409:
+        CONTROL._next_poll = 0
+    response = requests.Response()
+    response.status_code = status
+    response._content = raw
+    response.encoding = "utf-8"
+    return response
+
