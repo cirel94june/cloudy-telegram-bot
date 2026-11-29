@@ -30,6 +30,7 @@ import lock_guard
 import owner_dm
 import home_tools
 import home_sync
+import home_model_control
 import image_reply_policy
 from output_guard import split_reasoning
 
@@ -136,6 +137,13 @@ if ANTHROPIC_THINKING_EFFORT not in ("low", "medium", "high", "xhigh", "max"):
 MODEL_MAX_TOKENS = int(os.environ.get("MODEL_MAX_TOKENS", "1500"))
 if ANTHROPIC_THINKING_MODE == "adaptive":
     MODEL_MAX_TOKENS = max(MODEL_MAX_TOKENS, 2500)
+
+def _home_model_routes():
+    return home_model_control.CONTROL.plan((
+        ("primary", CLAUDE_URL, CLAUDE_KEY, API_FORMAT, CLAUDE_MODELS),
+        ("backup", BACKUP_BASE_URL, BACKUP_API_KEY, BACKUP_API_FORMAT, BACKUP_MODELS),
+    ))
+
 
 # 记忆（Gist 旧系统，作为 fallback）
 MEMORY_URL = os.environ.get("MEMORY_GIST_URL", "")
@@ -1447,18 +1455,13 @@ def _call_ai_simple(prompt, max_tokens=500):
                         return block["text"].strip()
         return None
 
-    try:
-        result = _try_call(CLAUDE_URL, CLAUDE_KEY, API_FORMAT, CLAUDE_MODELS)
-        if result:
-            return result
-    except Exception as e:
-        print(f"[WARN] 主API(simple)失败: {e}")
-
-    if BACKUP_API_KEY and BACKUP_BASE_URL and BACKUP_MODELS:
+    for slot, base, key, protocol, models in _home_model_routes():
         try:
-            return _try_call(BACKUP_BASE_URL, BACKUP_API_KEY, BACKUP_API_FORMAT, BACKUP_MODELS)
+            result = _try_call(base, key, protocol, models)
+            if result:
+                return result
         except Exception as e:
-            print(f"[ERROR] 备用API(simple)也失败: {e}")
+            print(f"[WARN] {slot} API(simple)失败: {type(e).__name__}")
     return None
 
 
@@ -2210,24 +2213,14 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
             raise result_box["error"]
         return result_box.get("reply")
 
-    # 先试主API
-    try:
-        reply = _run_api_with_deadline(CLAUDE_URL, CLAUDE_KEY, API_FORMAT, CLAUDE_MODELS, "primary")
-        if reply:
-            return _prepare_reply(reply)
-    except Exception as e:
-        print(f"[WARN] 主API失败: {e}")
-
-    # 主API挂了，试备用
-    if BACKUP_API_KEY and BACKUP_BASE_URL and BACKUP_MODELS:
-        print(f"[INFO] 切换到备用API...")
+    # 原始模式沿用主备策略；手动模式只用选定线路，不悄悄换付费模型。
+    for slot, base, key, protocol, models in _home_model_routes():
         try:
-            reply = _run_api_with_deadline(BACKUP_BASE_URL, BACKUP_API_KEY, BACKUP_API_FORMAT, BACKUP_MODELS, "backup")
+            reply = _run_api_with_deadline(base, key, protocol, models, slot)
             if reply:
                 return _prepare_reply(reply)
         except Exception as e:
-            print(f"[ERROR] 备用API也失败: {e}")
-
+            print(f"[WARN] {slot} API失败: {type(e).__name__}")
     return None
 
 
@@ -3381,11 +3374,15 @@ def parse_and_execute_actions(reply, chat_id, action_context=None):
 def _call_ai_for_bio(system_prompt, user_prompt, max_tokens=100):
     """轻量 AI 调用，用于签名生成等短任务"""
     try:
-        base = CLAUDE_URL.rstrip("/")
-        if API_FORMAT == "openai":
-            headers = {"Authorization": f"Bearer {CLAUDE_KEY}", "Content-Type": "application/json"}
+        routes = _home_model_routes()
+        if not routes:
+            return None
+        slot, url, key, protocol, models = routes[0]
+        base = url.rstrip("/")
+        if protocol == "openai":
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
             body = {
-                "model": random.choice(CLAUDE_MODELS),
+                "model": random.choice(models),
                 "max_tokens": max_tokens,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -3397,9 +3394,9 @@ def _call_ai_for_bio(system_prompt, user_prompt, max_tokens=100):
             if "choices" in result:
                 return result["choices"][0]["message"]["content"].strip()
         else:
-            headers = {"x-api-key": CLAUDE_KEY, "content-type": "application/json", "anthropic-version": "2023-06-01"}
+            headers = {"x-api-key": key, "content-type": "application/json", "anthropic-version": "2023-06-01"}
             body = {
-                "model": random.choice(CLAUDE_MODELS),
+                "model": random.choice(models),
                 "max_tokens": max_tokens,
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_prompt}],
@@ -3411,7 +3408,7 @@ def _call_ai_for_bio(system_prompt, user_prompt, max_tokens=100):
                     if block.get("type") == "text":
                         return block["text"].strip()
     except Exception as e:
-        print(f"[AI-SIMPLE] call failed: {e}")
+        print(f"[AI-SIMPLE] call failed: {type(e).__name__}")
     return None
 
 
