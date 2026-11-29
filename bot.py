@@ -1432,7 +1432,7 @@ def _call_ai_simple(prompt, max_tokens=500):
             headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
             body = {"model": random.choice(models), "max_tokens": max_tokens,
                     "messages": [{"role": "user", "content": prompt}]}
-            resp = requests.post(f"{base}/chat/completions", headers=headers, json=body, timeout=60)
+            resp = home_model_control.post(f"{base}/chat/completions", headers=headers, json=body, timeout=60)
             result = resp.json()
             if "choices" in result and result["choices"]:
                 choice = result["choices"][0]
@@ -1444,7 +1444,7 @@ def _call_ai_simple(prompt, max_tokens=500):
             headers = {"x-api-key": api_key, "content-type": "application/json", "anthropic-version": "2023-06-01"}
             body = {"model": random.choice(models), "max_tokens": max_tokens,
                     "messages": [{"role": "user", "content": prompt}]}
-            resp = requests.post(f"{base}/messages", headers=headers, json=body, timeout=60)
+            resp = home_model_control.post(f"{base}/messages", headers=headers, json=body, timeout=60)
             result = resp.json()
             if result.get("stop_reason") == "max_tokens":
                 print(f"[WARN] simple API output truncated at {max_tokens} tokens")
@@ -2154,14 +2154,14 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
                     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
                     body = {"model": model, "max_tokens": MODEL_MAX_TOKENS,
                             "messages": [{"role": "system", "content": _plain_system(system_static, system_dynamic)}] + route_messages}
-                    resp = requests.post(f"{b}/chat/completions", headers=headers, json=body, timeout=120)
+                    resp = home_model_control.post(f"{b}/chat/completions", headers=headers, json=body, timeout=120)
                 else:
                     headers = {"x-api-key": api_key, "content-type": "application/json",
                                "anthropic-version": "2023-06-01"}
                     body = {"model": model, "max_tokens": MODEL_MAX_TOKENS,
                             "system": _anthropic_system(system_static, system_dynamic, b), "messages": route_messages}
                     _apply_reasoning_request_options(body, api_format)
-                    resp = requests.post(f"{b}/messages", headers=headers, json=body, timeout=120)
+                    resp = home_model_control.post(f"{b}/messages", headers=headers, json=body, timeout=120)
                     for _retry in range(2):
                         if not _cache_marker_rejected(resp, body, b):
                             break
@@ -2169,7 +2169,7 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
                         if remaining <= 0:
                             return None
                         body["system"] = _anthropic_system(system_static, system_dynamic, b)
-                        resp = requests.post(f"{b}/messages", headers=headers, json=body,
+                        resp = home_model_control.post(f"{b}/messages", headers=headers, json=body,
                                              timeout=(min(5.0, remaining), min(120, remaining)))
                 try:
                     result = resp.json()
@@ -3389,7 +3389,7 @@ def _call_ai_for_bio(system_prompt, user_prompt, max_tokens=100):
                     {"role": "user", "content": user_prompt},
                 ],
             }
-            resp = requests.post(f"{base}/chat/completions", headers=headers, json=body, timeout=30)
+            resp = home_model_control.post(f"{base}/chat/completions", headers=headers, json=body, timeout=30)
             result = resp.json()
             if "choices" in result:
                 return result["choices"][0]["message"]["content"].strip()
@@ -3401,7 +3401,7 @@ def _call_ai_for_bio(system_prompt, user_prompt, max_tokens=100):
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_prompt}],
             }
-            resp = requests.post(f"{base}/messages", headers=headers, json=body, timeout=30)
+            resp = home_model_control.post(f"{base}/messages", headers=headers, json=body, timeout=30)
             result = resp.json()
             if "content" in result:
                 for block in result["content"]:
