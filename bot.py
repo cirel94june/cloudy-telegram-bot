@@ -29,6 +29,7 @@ from hub_window import WindowRecovery
 import lock_guard
 import owner_dm
 import home_tools
+import home_model_control
 import home_sync
 import image_reply_policy
 from output_guard import split_reasoning
@@ -2210,24 +2211,16 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
             raise result_box["error"]
         return result_box.get("reply")
 
-    # 先试主API
-    try:
-        reply = _run_api_with_deadline(CLAUDE_URL, CLAUDE_KEY, API_FORMAT, CLAUDE_MODELS, "primary")
-        if reply:
-            return _prepare_reply(reply)
-    except Exception as e:
-        print(f"[WARN] 主API失败: {e}")
-
-    # 主API挂了，试备用
+    routes = [(CLAUDE_URL, CLAUDE_KEY, API_FORMAT, CLAUDE_MODELS, "primary")]
     if BACKUP_API_KEY and BACKUP_BASE_URL and BACKUP_MODELS:
-        print(f"[INFO] 切换到备用API...")
+        routes.append((BACKUP_BASE_URL, BACKUP_API_KEY, BACKUP_API_FORMAT, BACKUP_MODELS, "backup"))
+    for route in home_model_control.CONTROL.plan(routes):
         try:
-            reply = _run_api_with_deadline(BACKUP_BASE_URL, BACKUP_API_KEY, BACKUP_API_FORMAT, BACKUP_MODELS, "backup")
+            reply = _run_api_with_deadline(*route)
             if reply:
                 return _prepare_reply(reply)
         except Exception as e:
-            print(f"[ERROR] 备用API也失败: {e}")
-
+            print(f"[ERROR] {route[-1]} API失败: {e}")
     return None
 
 
