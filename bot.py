@@ -281,16 +281,28 @@ HUB_CONTEXT_STATE_LOCK = Lock()
 HUB_CONTEXT_STATE = {"busy": False}
 
 
-def _hub_get_context_network(user_message, recent_messages=None, chat_id=""):
-    """调 Memory Hub gateway 获取记忆注入文本 + 记忆活动摘要，超时重试1次"""
+def _hub_get_context_network(user_message, recent_messages=None, chat_id="", chat_type="", background=False):
+    """Bounded gateway context with an opt-in, scoped continuity delivery receipt."""
     if not MEMORY_HUB_URL or not MEMORY_HUB_SECRET or not AI_ID:
-        return None, ""
+        return None, "", None
+    cid = str(chat_id)
+    if cid.startswith("-"):
+        if cid not in PRIVATE_CHATS or chat_type in {"big_group", "public_group", "group"}:
+            chat_type = "public_group"
+        elif chat_type in {"small_group", "private_group", ""}:
+            chat_type = "private_group"
+        else:
+            chat_type = "public_group"
     payload = {
         "user_message": user_message[:1000],
         "ai_id": AI_ID,
         "recent_messages": (recent_messages or [])[-5:],
         "chat_id": str(chat_id),
-        "chat_type": "private" if not str(chat_id).startswith("-") else ("private_group" if str(chat_id) in PRIVATE_CHATS else "public_group"),
+        "chat_type": chat_type,
+        "platform": "telegram",
+        "background": bool(background),
+        "defer_continuity": bool(not background and chat_id
+                                 and chat_type in {"private", "private_group", "small_group"}),
     }
     for attempt in range(2):
         try:
@@ -303,7 +315,15 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id=""):
             )
             if resp.status_code == 200:
                 data = resp.json()
-                return data.get("inject_text", ""), data.get("recall_summary", "")
+                text = data.get("inject_text", "")
+                meta = data.get("continuity")
+                token = meta.get("delivery_token") if isinstance(meta, dict) else None
+                ack = None
+                if (payload["defer_continuity"] and isinstance(text, str) and text.strip()
+                        and isinstance(token, str) and 0 < len(token) <= 128):
+                    ack = {"ai_id": AI_ID, "chat_id": str(chat_id), "platform": "telegram",
+                           "chat_type": chat_type, "delivery_token": token}
+                return text, data.get("recall_summary", ""), ack
             print(f"[HUB] context failed: HTTP {resp.status_code} {resp.text[:200]}")
             break
         except requests.exceptions.Timeout:
@@ -313,19 +333,59 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id=""):
         except Exception as e:
             print(f"[HUB-ERROR] context call failed for chat {chat_id}: {e}")
             break
-    return None, ""
+    return None, "", None
 
 
-def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type=""):
+def hub_ack_continuity(metadata):
+    """Acknowledge continuity only after the receiving model has completed a reply."""
+    if not isinstance(metadata, dict):
+        return False
+    ai_id = metadata.get("ai_id")
+    chat_id = metadata.get("chat_id")
+    platform = metadata.get("platform")
+    last_id = metadata.get("last_id")
+    if not ai_id or ai_id != AI_ID or not str(chat_id or "").strip() or platform != "telegram":
+        return False
+    token = metadata.get("delivery_token")
+    payload = {"ai_id": ai_id, "chat_id": str(chat_id), "platform": platform}
+    if token is not None:
+        chat_type = metadata.get("chat_type")
+        if (not isinstance(token, str) or not 0 < len(token) <= 128
+                or chat_type not in {"private", "private_group", "small_group"}):
+            return False
+        payload.update(chat_type=chat_type, delivery_token=token)
+    elif type(last_id) is int and last_id > 0:
+        payload["last_id"] = last_id  # compatible with previous fresh-session gateway
+    else:
+        return False
+    try:
+        response = requests.post(
+            f"{MEMORY_HUB_URL.rstrip('/')}/api/gateway/continuity/ack",
+            headers=_hub_headers(),
+            json=payload,
+            timeout=(0.5, 1),
+        )
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict) or result.get("acknowledged") is not True:
+            print("[HUB-WARN] fresh-session continuity acknowledgement was not accepted")
+            return False
+        return True
+    except Exception as exc:
+        print(f"[HUB-WARN] fresh-session continuity acknowledgement unavailable: {type(exc).__name__}")
+        return False
+
+
+def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type="", include_ack=False, background=False):
     """Give Hub one bounded chance; never let recall hold a Telegram reply."""
     recent_messages = lock_guard.without_ai_locks(recent_messages) if recent_messages else recent_messages
     if not MEMORY_HUB_URL or not MEMORY_HUB_SECRET or not AI_ID:
-        return None, ""
+        return (None, "", None) if include_ack else (None, "")
 
     with HUB_CONTEXT_STATE_LOCK:
         if HUB_CONTEXT_STATE["busy"]:
             print(f"[HUB-WARN] context already in flight; skip recall for chat={chat_id}")
-            return None, ""
+            return (None, "", None) if include_ack else (None, "")
         HUB_CONTEXT_STATE["busy"] = True
 
     result_box = {}
@@ -338,9 +398,10 @@ def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type=""
                     recent_messages=recent_messages,
                     chat_id=chat_id,
                     chat_type=chat_type,
+                    **({"background": True} if background else {}),
                 )
             except TypeError as exc:
-                if "chat_type" not in str(exc):
+                if background or "chat_type" not in str(exc):
                     raise
                 result_box["value"] = _hub_get_context_network(
                     user_message,
@@ -359,8 +420,17 @@ def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type=""
 
     if worker.is_alive():
         print(f"[HUB-WARN] context hard timeout after 8s chat={chat_id}; reply continues")
-        return None, ""
-    return result_box.get("value", (None, ""))
+        return (None, "", None) if include_ack else (None, "")
+    value = result_box.get("value", (None, "", None))
+    if not isinstance(value, (tuple, list)):
+        value = (None, "", None)
+    if len(value) < 2:
+        value = (None, "", None)
+    elif len(value) == 2:
+        value = (value[0], value[1], None)
+    else:
+        value = (value[0], value[1], value[2])
+    return value if include_ack else value[:2]
 
 
 def hub_post_process(user_message, ai_response, chat_id=""):
@@ -399,36 +469,81 @@ def hub_post_process(user_message, ai_response, chat_id=""):
     return ""
 
 
+_HUB_CAPTURE_SUCCESS_STATUSES = frozenset({
+    "buffered", "extracted", "extracting_async", "duplicate", "logged_only",
+})
+
+
 def hub_capture_log(user_message, ai_response, chat_id="", message_timestamp=None,
                     message_id="", sender_id="", sender_type="", thread_id="", reply_to_id=""):
-    """调 Memory Hub 对话捕获（后台调用）"""
+    """Capture a Telegram turn; verify Hub's business ack and retry once with the same event id."""
     if not MEMORY_HUB_URL or not MEMORY_HUB_SECRET or not AI_ID:
         return
     if lock_guard.is_lock_refusal(ai_response):
         ai_response = ""  # 只记小猫这句，不把「已锁定」写进原文库（重启恢复时会被读回来）
     try:
-        response = requests.post(
-            f"{MEMORY_HUB_URL.rstrip('/')}/api/capture/log",
-            headers=_hub_headers(),
-            json={
-                "user_message": user_message[:2000],
-                "ai_response": ai_response[:2000],
-                "ai_id": AI_ID,
-                "platform": "telegram",
-                "chat_id": str(chat_id),
-                "chat_type": "private" if not str(chat_id).startswith("-") else ("private_group" if str(chat_id) in PRIVATE_CHATS else "public_group"),
-                "message_timestamp": message_timestamp,
-                "message_id": str(message_id or ""),
-                "sender_id": str(sender_id or ""),
-                "sender_type": str(sender_type or ""),
-                "thread_id": str(thread_id or ""),
-                "reply_to_id": str(reply_to_id or ""),
-            },
-            timeout=10,
-        )
-        response.raise_for_status()
-    except Exception as e:
-        print(f"[HUB] capture error: {type(e).__name__}")
+        cid = str(chat_id)
+        if not cid.startswith("-"):
+            chat_type = "private"
+        elif cid in PRIVATE_CHATS:
+            chat_type = "private_group"
+        else:
+            chat_type = "public_group"
+        event_id = str(message_id or "")
+        payload = {
+            "user_message": user_message[:2000],
+            "ai_response": ai_response[:2000],
+            "ai_id": AI_ID,
+            "platform": "telegram",
+            "chat_id": cid,
+            "chat_type": chat_type,
+            "message_timestamp": message_timestamp,
+            "message_id": event_id,
+            "sender_id": str(sender_id or ""),
+            "sender_type": str(sender_type or ""),
+            "thread_id": str(thread_id or ""),
+            "reply_to_id": str(reply_to_id or ""),
+        }
+        # The normal Telegram message path supplies message_id. Reusing it makes a
+        # retry safe: if Hub stored the turn but its response was lost, it returns
+        # "duplicate" instead of writing a second raw event. Synthetic messages
+        # without an id are deliberately not retried because they are not idempotent.
+        attempts = 2 if event_id else 1
+        for attempt in range(attempts):
+            try:
+                response = requests.post(
+                    f"{MEMORY_HUB_URL.rstrip('/')}/api/capture/log",
+                    headers=_hub_headers(),
+                    json=payload,
+                    timeout=10,
+                )
+                response.raise_for_status()
+                try:
+                    acknowledgement = response.json()
+                except Exception:
+                    acknowledgement = None
+                if isinstance(acknowledgement, dict):
+                    status = acknowledgement.get("status")
+                    if status in _HUB_CAPTURE_SUCCESS_STATUSES:
+                        return
+                    if status == "error" and acknowledgement.get("error") != "raw_vault_write_failed":
+                        # A permanent business rejection will not improve by replaying the same turn.
+                        print("[HUB] capture rejected by Hub")
+                        return
+                if attempt + 1 < attempts:
+                    print("[HUB-WARN] capture business acknowledgement missing or retryable; retrying with stable event id")
+                    time.sleep(0.25)
+                    continue
+                print("[HUB-WARN] capture business acknowledgement not confirmed")
+                return
+            except Exception as error:
+                if attempt + 1 < attempts:
+                    print(f"[HUB-WARN] capture transport failed ({type(error).__name__}); retrying with stable event id")
+                    time.sleep(0.25)
+                    continue
+                print(f"[HUB] capture error: {type(error).__name__}")
+    except Exception as error:
+        print(f"[HUB] capture error: {type(error).__name__}")
 
 
 def _send_memory_notify(chat_id, recall_summary, store_summary):
@@ -2906,7 +3021,7 @@ def generate_moment_text(chat_id, topic=""):
                 for item in history[-5:]
             ],
             chat_id=cid,
-            chat_type=chat_type,
+            chat_type=chat_type, background=True,
         )
         context_block = f"""你的核心身份、关系与语言习惯：
 {(core_memory or '')[:3500]}
@@ -3425,7 +3540,7 @@ def update_bot_bio():
 
     def _do_update():
         try:
-            hub_memory, _ = hub_get_context("现在的心情", chat_id="")
+            hub_memory, _ = hub_get_context("现在的心情", chat_id="", background=True)
             memory_context = hub_memory or ""
 
             tz = ZoneInfo(TIMEZONE)
@@ -3697,7 +3812,10 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
         # 优先从 Memory Hub 获取记忆，失败则 fallback 到 Gist
         recent_for_hub = build_model_messages(history, history_limit=5)
         print(f"[TRACE] hub context start chat={chat_id}")
-        hub_memory, recall_summary = hub_get_context(text, recent_messages=recent_for_hub, chat_id=chat_id, chat_type=chat_type)
+        hub_context = hub_get_context(text, recent_messages=recent_for_hub, chat_id=chat_id,
+                                      chat_type=chat_type, include_ack=True, background=sender_is_bot)
+        hub_memory, recall_summary = hub_context[:2]
+        continuity_ack = hub_context[2] if len(hub_context) > 2 else None
         print(f"[TRACE] hub context end chat={chat_id} got_memory={bool(hub_memory)}")
         if hub_memory:
             memory = f'【你的长期记忆——自然地参考，但绝对不要在对话中复述、引用或提及这些记忆的存在。像一个真正记住这些事的人一样，在合适的时候自然地运用，不合适就不提。不要说"我记得""根据记忆""我的记忆里"这类话。】\n{hub_memory}'
@@ -3865,6 +3983,10 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
             print(f"[CONVERSATION] reply not stored because Telegram send failed chat={chat_id}")
             _save_window_history(history, chat_id, thread_id)
             return
+
+        # Only a Telegram-confirmed visible reply may consume the continuity offer.
+        if continuity_ack and not sender_is_bot:
+            hub_ack_continuity(continuity_ack)
 
         memory_reply = _record_delivered_agent_messages(
             chat_id,
