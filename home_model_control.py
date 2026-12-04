@@ -51,7 +51,8 @@ class HomeModelControl:
                        for base, key, protocol, models, slot in defaults)
         available = {slot: list(dict.fromkeys(m for m in models if valid_model(m)))[:32]
                      for base, key, _, models, slot in routes
-                     if base and key and slot in SLOTS and any(valid_model(m) for m in models)}
+                     if base and key and slot in SLOTS and any(valid_model(m) for m in models)
+                     and sum(r[-1] == slot for r in routes) == 1}
         if time.monotonic() >= self.next_poll and self.lock.acquire(blocking=False):
             try:
                 if time.monotonic() >= self.next_poll:
@@ -72,7 +73,14 @@ class HomeModelControl:
                         pass
             finally:
                 self.lock.release()
-        slot, model, _ = self.selection
+        slot, model, revision = self.selection
+        # A restarted connected bot cannot know whether the owner selected a
+        # fixed route before restart. Do not silently restore legacy fallback.
+        # Home must be released first; a configured bridge must return a valid
+        # revision before the first inference. Unconnected legacy bots retain
+        # their old behavior, and a known in-process choice survives outages.
+        if revision < 0 and home_tools.enabled():
+            return ()
         if slot == "default":
             return routes
         # An explicit choice is a single route; never silently fall back to a
@@ -80,7 +88,8 @@ class HomeModelControl:
         if model not in available.get(slot, []):
             return ()
         return tuple((base, key, protocol, (model,), label)
-                     for base, key, protocol, _, label in routes if label == slot)
+                     for base, key, protocol, models, label in routes
+                     if label == slot and base and key and model in models)
 
 
 CONTROL = HomeModelControl()
