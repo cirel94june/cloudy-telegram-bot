@@ -3307,7 +3307,7 @@ def parse_and_execute_actions(reply, chat_id, action_context=None):
     for raw_target, relay_text in re.findall(relay_pattern, clean_reply, flags=re.DOTALL):
         target = _resolve_relay_target(raw_target, chat_id)
         relay_text = _clean_internal_text(relay_text)[:500]
-        if CECI_ID and relay_sender_id != str(CECI_ID):
+        if not CECI_ID or relay_sender_id != str(CECI_ID):
             add_note("⚠️ 跨聊天传话只接受小猫本人请求")
             continue
         if not target:
@@ -3319,12 +3319,12 @@ def parse_and_execute_actions(reply, chat_id, action_context=None):
         if not relay_text:
             add_note("⚠️ 传话内容是空的，没有发送")
             continue
-        if _action_recently_done(f"relay:{target}:{relay_text[:80]}"):
+        if _action_recently_done(f"relay:{target}:{relay_text}"):
             print(f"[RELAY] skip duplicate target={target}")
             continue
         sent_messages = send_telegram_split(target, relay_text) or []
         if not sent_messages:
-            _forget_failed_action(f"relay:{target}:{relay_text[:80]}")
+            _forget_failed_action(f"relay:{target}:{relay_text}")
             add_note("⚠️ 传话失败：Telegram 没有确认消息已送达")
             continue
 
