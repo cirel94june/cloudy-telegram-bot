@@ -78,6 +78,8 @@ def generate(update,messages,*,transport=None):
         raise Refused("共享口粮请求未确认，未自动重发") from None
     if status!=200:
         detail=data.get("detail") if isinstance(data,dict) else None
+        if not isinstance(detail,str):
+            detail=None
         reasons={"shared_disabled":"共享口粮尚未启用","policy_disabled":"共享口粮尚未选定或已暂停",
             "grant_missing_or_changed":"家庭线路授权已变化，请在家里重新选粮",
             "duplicate_request":"这条消息已申请过口粮，未重复请求",

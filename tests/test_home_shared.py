@@ -36,7 +36,7 @@ def test_client_posts_only_stable_identity_and_context(monkeypatch):
     assert headers["X-AH-Shared-Key"]=="s"*40
     assert "model" not in body and "key" not in body
 
-@pytest.mark.parametrize("status,body",[(302,{}),(409,{"detail":"duplicate_request"}),(429,{"detail":"rate_limit"}),(502,{"detail":"payment_required"}),(200,{"ok":False})])
+@pytest.mark.parametrize("status,body",[(302,{}),(409,{"detail":"duplicate_request"}),(429,{"detail":"rate_limit"}),(502,{"detail":"payment_required"}),(200,{"ok":False}),(400,{"detail":[{"msg":"invalid"}]})])
 def test_failure_never_retries(monkeypatch,status,body):
     for k,v in ENV.items():monkeypatch.setenv(k,v)
     transport=mock.Mock(return_value=(status,json.dumps(body).encode()))
