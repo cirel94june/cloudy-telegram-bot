@@ -29,6 +29,7 @@ from hub_window import WindowRecovery
 import lock_guard
 import owner_dm
 import home_tools
+import home_shared
 import home_sync
 import image_reply_policy
 from output_guard import split_reasoning
@@ -2093,7 +2094,7 @@ def _cache_marker_rejected(resp, body, api_base=""):
 
 
 def call_claude(user_content, memory, history, current_user_time, is_group=False, chat_id="",
-                external_data=False, image_reply_optional=False):
+                external_data=False, image_reply_optional=False, shared_update=None):
     """调用 AI API，支持 Anthropic 和 OpenAI 两种格式"""
     # 带着回家借来的外部资料时：回复里的 [记住:] / [更新状态:] 不交给 Hub，只删掉（home_tools.py）
     _process_caps = home_tools.strip_untrusted_actions if external_data else _hub_process_capabilities
@@ -2203,7 +2204,8 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
 
     if CECI_ID:
         system_prompt += owner_dm.prompt_hint(USER_NAME)
-    system_prompt += home_tools.prompt_hint(USER_NAME)  # 回家借工具（AnimalsHome docs/施工方案-bot出门.md）
+    if shared_update is None:
+        system_prompt += home_tools.prompt_hint(USER_NAME)  # 回家借工具（AnimalsHome docs/施工方案-bot出门.md）
     system_static, system_dynamic = _split_system_prompt(system_prompt, [identity_hint, time_awareness, memory, cross_chat])
     if pin_state_dynamic:
         system_dynamic = (system_dynamic or "【此刻的背景（每次都会变）】") + "\n" + pin_state_dynamic
@@ -2218,6 +2220,13 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
     # 多模态：带图片时替换最后一条 user 消息
     if isinstance(user_content, list) and messages and messages[-1]["role"] == "user":
         messages[-1]["content"] = user_content
+
+    if shared_update is not None:
+        if is_group or external_data or image_reply_optional or isinstance(user_content,list):
+            raise home_shared.Refused("共享口粮试用暂只支持主人私聊文字")
+        reply = home_shared.generate(shared_update,
+            [{"role":"system","content":_plain_system(system_static,system_dynamic)}]+messages)
+        return _prepare_reply(reply)
 
     base = CLAUDE_URL.rstrip("/")
 
@@ -3833,6 +3842,8 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
         print(f"[DEBUG] Bot 被唤醒，调用 AI...")
         send_chat_action(chat_id, "typing")
 
+        shared_update = home_shared.select_update(owner_id=CECI_ID,chat_id=chat_id,
+            sender_id=sender_id,chat_kind=chat_type,message_id=msg_id,sender_is_bot=sender_is_bot)
         # Keep images format-neutral here; each API route converts them to its own protocol.
         if image_b64:
             current_context = build_model_messages(history, history_limit=1)
@@ -3843,9 +3854,9 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
                 for b64_data, mime in imgs
             ]
             user_content.append({"type": "text", "text": api_text})
-            reply = call_claude(user_content, memory, history, u_time, is_group=str(chat_id).startswith("-"), chat_id=chat_id, image_reply_optional=image_reply_optional)
+            reply = call_claude(user_content, memory, history, u_time, is_group=str(chat_id).startswith("-"), chat_id=chat_id, image_reply_optional=image_reply_optional, shared_update=shared_update)
         else:
-            reply = call_claude(formatted_input, memory, history, u_time, is_group=str(chat_id).startswith("-"), chat_id=chat_id)
+            reply = call_claude(formatted_input, memory, history, u_time, is_group=str(chat_id).startswith("-"), chat_id=chat_id, shared_update=shared_update)
 
         model_cot_text = ""
         if isinstance(reply, dict):
@@ -3855,7 +3866,7 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
 
         # 回家借工具：回复里有 [回家:…] 就先不发，借完再问一次模型。
         # 借回来的是外部资料：作为历史末尾单独一条交给模型（不进系统提示词），这次回复里的动作只删不执行
-        home_requests = home_tools.find_requests(reply) if home_tools.enabled() else []
+        home_requests = home_tools.find_requests(reply) if shared_update is None and home_tools.enabled() else []
         borrowed_from_home = bool(home_requests)
         if home_requests:
             send_chat_action(chat_id, "typing")
@@ -4007,6 +4018,10 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
             daemon=True,
         ).start()
 
+    except home_shared.Refused as error:
+        if should_reply:
+            send_telegram(chat_id,"⚠️ "+str(error))
+        return
     except Exception as e:
         import traceback
         err_trace = traceback.format_exc()
