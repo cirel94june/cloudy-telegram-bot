@@ -504,9 +504,14 @@ def hub_capture_log(user_message, ai_response, chat_id="", message_timestamp=Non
         else:
             chat_type = "public_group"
         event_id = str(message_id or "")
+        # Do not silently truncate a turn and accept a full-storage receipt
+        # for the truncated request. The Hub raw-vault limit is 4000 per side.
+        if len(user_message) > 4000 or len(ai_response) > 4000:
+            print("[HUB-WARN] raw capture not sent: turn exceeds 4000 characters")
+            return
         payload = {
-            "user_message": user_message[:2000],
-            "ai_response": ai_response[:2000],
+            "user_message": user_message,
+            "ai_response": ai_response,
             "ai_id": AI_ID,
             "platform": "telegram",
             "chat_id": cid,
@@ -531,6 +536,11 @@ def hub_capture_log(user_message, ai_response, chat_id="", message_timestamp=Non
                     json=payload,
                     timeout=10,
                 )
+                # An explicit permanent rejection is not a transport retry.
+                http_status = response.status_code
+                if type(http_status) is int and 400 <= http_status < 500 and http_status not in (408, 429):
+                    print(f"[HUB-WARN] raw capture rejected: HTTP {http_status}; not confirmed")
+                    return
                 response.raise_for_status()
                 try:
                     acknowledgement = response.json()
@@ -539,7 +549,27 @@ def hub_capture_log(user_message, ai_response, chat_id="", message_timestamp=Non
                 if isinstance(acknowledgement, dict):
                     status = acknowledgement.get("status")
                     if status in _HUB_CAPTURE_SUCCESS_STATUSES:
-                        return
+                        proof = acknowledgement.get("capture_receipt")
+                        raw_id = acknowledgement.get("raw_event_id")
+                        recovery = acknowledgement.get("mode") == "raw_capture_only"
+                        if "capture_receipt" in acknowledgement or (recovery and event_id):
+                            valid = (isinstance(proof, dict)
+                                     and type(proof.get("version")) is int and proof["version"] == 1
+                                     and type(raw_id) is int and raw_id > 0
+                                     and type(proof.get("raw_event_id")) is int
+                                     and proof["raw_event_id"] == raw_id
+                                     and bool(event_id) and proof.get("event_id") == event_id
+                                     and proof.get("complete") is True)
+                        elif recovery:
+                            valid = type(raw_id) is int and raw_id > 0
+                        else:
+                            valid = True  # existing unversioned Hub compatibility
+                        if valid:
+                            if recovery:
+                                print("[HUB] raw capture confirmed; long-term extraction paused")
+                            return
+                        # Mismatched/incomplete versioned proof is uncertain.
+                        print("[HUB-WARN] raw capture receipt invalid; not confirmed")
                     if status == "error" and acknowledgement.get("error") != "raw_vault_write_failed":
                         # A permanent business rejection will not improve by replaying the same turn.
                         print("[HUB] capture rejected by Hub")
