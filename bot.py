@@ -22,7 +22,7 @@ import random
 import time
 from datetime import datetime
 from flask import Flask, request
-from threading import Thread, Lock
+from threading import Thread, Lock, BoundedSemaphore
 from queue import Queue
 from zoneinfo import ZoneInfo
 from hub_window import WindowRecovery
@@ -489,13 +489,17 @@ _HUB_CAPTURE_SUCCESS_STATUSES = frozenset({
 })
 
 
+_HUB_CAPTURE_DEFERRED_SLOTS = BoundedSemaphore(16)
+
+
 def hub_capture_log(user_message, ai_response, chat_id="", message_timestamp=None,
                     message_id="", sender_id="", sender_type="", thread_id="", reply_to_id=""):
-    """Capture a Telegram turn; verify Hub's business ack and retry once with the same event id."""
+    """Capture a Telegram turn; verify Hub business ACK; retry transient failures with the same event id."""
     if not MEMORY_HUB_URL or not MEMORY_HUB_SECRET or not AI_ID:
         return
     if lock_guard.is_lock_refusal(ai_response):
         ai_response = ""  # 只记小猫这句，不把「已锁定」写进原文库（重启恢复时会被读回来）
+    deferred_slot = False
     try:
         cid = str(chat_id)
         if not cid.startswith("-"):
@@ -528,8 +532,18 @@ def hub_capture_log(user_message, ai_response, chat_id="", message_timestamp=Non
         # retry safe: if Hub stored the turn but its response was lost, it returns
         # "duplicate" instead of writing a second raw event. Synthetic messages
         # without an id are deliberately not retried because they are not idempotent.
-        attempts = 2 if event_id else 1
-        for attempt in range(attempts):
+        delays = (0, 0.25, 15, 60, 180) if event_id else (0,)
+        attempts = len(delays)
+        for attempt, delay in enumerate(delays):
+            # Existing capture thread is separate from the reply path.
+            # Bound the number of long-lived deferred captures per process.
+            if attempt == 2:
+                deferred_slot = _HUB_CAPTURE_DEFERRED_SLOTS.acquire(blocking=False)
+                if not deferred_slot:
+                    print("[HUB-WARN] deferred capture capacity reached; raw capture unconfirmed")
+                    return
+            if delay:
+                time.sleep(delay)
             try:
                 response = requests.post(
                     f"{MEMORY_HUB_URL.rstrip('/')}/api/capture/log",
@@ -577,18 +591,19 @@ def hub_capture_log(user_message, ai_response, chat_id="", message_timestamp=Non
                         return
                 if attempt + 1 < attempts:
                     print("[HUB-WARN] capture business acknowledgement missing or retryable; retrying with stable event id")
-                    time.sleep(0.25)
                     continue
                 print("[HUB-WARN] capture business acknowledgement not confirmed")
                 return
             except Exception as error:
                 if attempt + 1 < attempts:
                     print(f"[HUB-WARN] capture transport failed ({type(error).__name__}); retrying with stable event id")
-                    time.sleep(0.25)
                     continue
                 print(f"[HUB] capture error: {type(error).__name__}")
     except Exception as error:
         print(f"[HUB] capture error: {type(error).__name__}")
+    finally:
+        if deferred_slot:
+            _HUB_CAPTURE_DEFERRED_SLOTS.release()
 
 
 def _send_memory_notify(chat_id, recall_summary, store_summary):
