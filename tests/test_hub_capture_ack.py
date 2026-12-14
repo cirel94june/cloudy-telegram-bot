@@ -69,6 +69,40 @@ class HubCaptureAckTest(unittest.TestCase):
         ])
         self.assertEqual(post.call_count, 2)
 
+    def test_deferred_retry_after_two_failures_preserves_payload(self):
+        post, sleep = self._run_capture([
+            requests.exceptions.Timeout("first"),
+            _response({"status":"error","error":"raw_vault_write_failed"}),
+            _response({"status":"duplicate","raw_event_id":321}),
+        ])
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(0.25), mock.call(15)])
+        first = post.call_args_list[0].kwargs["json"]
+        self.assertTrue(all(c.kwargs["json"] == first for c in post.call_args_list))
+
+    def test_deferred_retry_stops_on_permanent_rejection(self):
+        post, sleep = self._run_capture([
+            requests.exceptions.Timeout("first"),
+            requests.exceptions.Timeout("second"),
+            _response({"status":"error","error":"invalid_message"}),
+        ])
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(0.25), mock.call(15)])
+
+    def test_deferred_retry_is_bounded(self):
+        post, sleep = self._run_capture([requests.exceptions.Timeout("offline")] * 5)
+        self.assertEqual(post.call_count, 5)
+        self.assertEqual(sleep.call_args_list,
+                         [mock.call(0.25),mock.call(15),mock.call(60),mock.call(180)])
+
+    def test_deferred_capacity_does_not_block_or_claim_success(self):
+        with mock.patch.object(bot, "_HUB_CAPTURE_DEFERRED_SLOTS") as slots:
+            slots.acquire.return_value = False
+            post, sleep = self._run_capture([requests.exceptions.Timeout("offline")] * 2)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(sleep.call_args_list, [mock.call(0.25)])
+        slots.release.assert_not_called()
+
     def test_permanent_hub_rejection_is_not_retried(self):
         post, sleep = self._run_capture([
             _response({"status": "error", "error": "invalid_message"}),
