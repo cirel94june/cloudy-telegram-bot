@@ -9,10 +9,15 @@ ENV={"AIONSHOME_URL":"https://home.invalid","AIONSHOME_OUTING_KEY":"o"*40,
      "AIONSHOME_TG_SHARED_KEY":"s"*40,"AIONSHOME_TG_SHARED_PRIVATE":"1"}
 
 def selection(**changes):
+    transport=changes.pop("transport",None)
+    if transport is None:
+        transport=lambda url,wire,headers,deadline:(200,b'{"ok":true,"private_enabled":true}')
     return h.select_update(**{"owner_id":"1234","chat_id":"1234","sender_id":"1234",
-        "chat_kind":"private","message_id":5678,"sender_is_bot":False,**changes})
+        "chat_kind":"private","message_id":5678,"sender_is_bot":False,
+        "transport":transport,**changes})
 
 def test_mode_and_owner_scope(monkeypatch):
+    for k,v in ENV.items():monkeypatch.setenv(k,v)
     monkeypatch.delenv("AIONSHOME_TG_SHARED_PRIVATE",raising=False)
     assert selection() is None
     monkeypatch.setenv("AIONSHOME_TG_SHARED_PRIVATE","1")
@@ -21,6 +26,42 @@ def test_mode_and_owner_scope(monkeypatch):
     assert selection(chat_id="9999",sender_id="9999") is None
     for changes in ({"sender_id":"9999"},{"message_id":None},{"sender_is_bot":True},{"owner_id":""}):
         with pytest.raises(h.Refused):selection(**changes)
+
+
+def test_home_private_switch_is_polled_and_controls_legacy_fallback(monkeypatch):
+    for k,v in ENV.items():monkeypatch.setenv(k,v)
+    calls=[]
+    def off(url,wire,headers,deadline):
+        calls.append((url,wire,headers))
+        return 200,b'{"ok":true,"private_enabled":false}'
+    assert h.select_update(owner_id="1234",chat_id="1234",sender_id="1234",
+        chat_kind="private",message_id=5678,transport=off) is None
+    assert len(calls)==1
+    assert calls[0][0]=="https://home.invalid/api/outing/tg-shared-status"
+    assert calls[0][1]==b"{}"
+    assert calls[0][2]["X-AH-Shared-Key"]==ENV["AIONSHOME_TG_SHARED_KEY"]
+
+    calls.clear()
+    def on(url,wire,headers,deadline):
+        calls.append(url)
+        return 200,b'{"ok":true,"private_enabled":true}'
+    assert h.select_update(owner_id="1234",chat_id="1234",sender_id="1234",
+        chat_kind="private",message_id=5678,transport=on)["message_id"]=="5678"
+    assert calls==["https://home.invalid/api/outing/tg-shared-status"]
+
+
+@pytest.mark.parametrize("status,raw",[
+    (403,b'{"detail":"shared_disabled"}'),
+    (200,b'{"ok":false,"private_enabled":true}'),
+    (200,b'{"ok":true,"private_enabled":"true"}'),
+    (200,b'not-json'),
+])
+def test_uncertain_home_private_switch_fails_closed(monkeypatch,status,raw):
+    for k,v in ENV.items():monkeypatch.setenv(k,v)
+    transport=mock.Mock(return_value=(status,raw))
+    with pytest.raises(h.Refused,match="开关状态未确认"):
+        selection(transport=transport)
+    assert transport.call_count==1
 
 def test_client_posts_only_stable_identity_and_context(monkeypatch):
     for k,v in ENV.items():monkeypatch.setenv(k,v)
