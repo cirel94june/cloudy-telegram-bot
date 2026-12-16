@@ -42,41 +42,63 @@ def _request_context():
     return base,headers
 
 
-def select_update(*,owner_id,chat_id,sender_id,chat_kind,message_id,sender_is_bot=False,transport=None):
-    # This process-level flag only opts the Bot into polling Home's owner
-    # switch. The actual on/off state lives in Home and is checked for every
-    # owner-private turn, so the owner never needs to edit Render variables.
+GROUP_KINDS=("small_group","big_group")
+GROUP_ID=re.compile(r"-[1-9][0-9]{0,18}",re.ASCII)
+
+
+def _group_id(value):
+    text=str(value) if type(value) in (str,int) else ""
+    return text if GROUP_ID.fullmatch(text) and -2**63<int(text)<0 else ""
+
+
+def select_update(*,owner_id,chat_id,sender_id,chat_kind,message_id,sender_is_bot=False,
+                  group_ids=(),private_group_ids=(),group_text=True,transport=None):
     if os.getenv("AIONSHOME_TG_SHARED_PRIVATE","")!="1":
         return None
-    if chat_kind!="private":
+    if chat_kind=="private":
+        owner=_id(owner_id)
+        if not owner:
+            raise Refused("共享口粮尚未配置主人身份")
+        if _id(chat_id)!=owner:
+            return None
+        if sender_is_bot or _id(sender_id)!=owner or not _id(message_id):
+            raise Refused("共享口粮无法确认本条主人私聊消息")
+        cid,sid=owner,owner
+        key,wire="private_enabled",b"{}"
+    elif chat_kind in GROUP_KINDS:
+        cid,sid=_group_id(chat_id),_id(sender_id)
+        if not group_text or not cid or cid not in group_ids:
+            return None
+        if (chat_kind=="small_group")!=(cid in private_group_ids):
+            raise Refused("共享口粮无法确认群聊范围")
+        if not sid or not _id(message_id):
+            return None
+        key,wire="group_enabled",json.dumps({"chat_kind":chat_kind}).encode()
+    else:
         return None
-    owner=_id(owner_id)
-    if not owner:
-        raise Refused("共享口粮尚未配置主人身份")
-    if _id(chat_id)!=owner:
-        return None
-    if sender_is_bot or _id(sender_id)!=owner or not _id(message_id):
-        raise Refused("共享口粮无法确认本条主人私聊消息")
     base,headers=_request_context()
     try:
         status,raw=(transport or home_tools._post)(base+"/api/outing/tg-shared-status",
-                    b"{}",headers,time.monotonic()+8)
+                    wire,headers,time.monotonic()+8)
         data=json.loads(raw)
     except Exception:
         raise Refused("共享口粮开关状态未确认，未发送模型请求") from None
-    if (status!=200 or not isinstance(data,dict) or set(data)!={"ok","private_enabled"}
-            or data.get("ok") is not True or type(data.get("private_enabled")) is not bool):
+    if (status!=200 or not isinstance(data,dict) or set(data)!={"ok",key}
+            or data.get("ok") is not True or type(data.get(key)) is not bool):
         raise Refused("共享口粮开关状态未确认，未发送模型请求")
-    if not data["private_enabled"]:
+    if not data[key]:
         return None
-    return {"chat_kind":"private","chat_id":owner,"sender_id":owner,"message_id":_id(message_id)}
+    return {"chat_kind":chat_kind,"chat_id":cid,"sender_id":sid,"message_id":_id(message_id)}
+
 
 def generate(update,messages,*,transport=None):
     if not isinstance(update,dict) or set(update)!={"chat_kind","chat_id","sender_id","message_id"}:
         raise Refused("共享口粮消息身份缺失")
-    if (update["chat_kind"]!="private" or not _id(update["chat_id"]) or
-            update["chat_id"]!=update["sender_id"] or not _id(update["message_id"])):
-        raise Refused("共享口粮仅支持主人私聊")
+    private=(update["chat_kind"]=="private" and _id(update["chat_id"])
+             and update["chat_id"]==update["sender_id"])
+    group=(update["chat_kind"] in GROUP_KINDS and _group_id(update["chat_id"]) and _id(update["sender_id"]))
+    if not (private or group) or not _id(update["message_id"]):
+        raise Refused("共享口粮消息范围无效")
     if not isinstance(messages,list) or not messages or any(
             not isinstance(m,dict) or set(m)!={"role","content"} or
             m["role"] not in ("system","user","assistant") or
@@ -100,7 +122,7 @@ def generate(update,messages,*,transport=None):
         detail=data.get("detail") if isinstance(data,dict) else None
         if not isinstance(detail,str):
             detail=None
-        reasons={"shared_disabled":"共享口粮尚未启用","private_disabled":"私聊共享已关闭","policy_disabled":"共享口粮尚未选定或已暂停",
+        reasons={"shared_disabled":"共享口粮尚未启用","group_disabled":"群聊共享已关闭","private_disabled":"私聊共享已关闭","policy_disabled":"共享口粮尚未选定或已暂停",
             "grant_missing_or_changed":"家庭线路授权已变化，请在家里重新选粮",
             "duplicate_request":"这条消息已申请过口粮，未重复请求",
             "rate_limit":"共享口粮保护限制已达到","actor_busy":"这只动物还有共享请求未结束",

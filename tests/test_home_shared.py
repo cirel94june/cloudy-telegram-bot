@@ -121,3 +121,39 @@ def test_actual_chat_generation_uses_shared_and_not_legacy(monkeypatch):
             bot.call_claude([{"type":"image"}],"",history,"",chat_id="1234",shared_update=selection())
         gen.assert_not_called()
         post.assert_not_called()
+
+@pytest.mark.parametrize("kind,cid,private",[
+    ("small_group","-1234",{"-1234"}),
+    ("big_group","-5678",{"-1234"}),
+])
+def test_group_selection_and_generation_preserve_chat_identity(monkeypatch,kind,cid,private):
+    for k,v in ENV.items():monkeypatch.setenv(k,v)
+    args=dict(owner_id="1234",chat_id=cid,sender_id="2345",chat_kind=kind,message_id=5678,
+              sender_is_bot=True,group_ids={"-1234","-5678"},private_group_ids=private)
+    off=mock.Mock(return_value=(200,b'{"ok":true,"group_enabled":false}'))
+    assert h.select_update(**args,transport=off) is None
+    assert json.loads(off.call_args.args[1])=={"chat_kind":kind}
+    on=mock.Mock(return_value=(200,b'{"ok":true,"group_enabled":true}'))
+    update=h.select_update(**args,transport=on)
+    assert update=={"chat_kind":kind,"chat_id":cid,"sender_id":"2345","message_id":"5678"}
+    with mock.patch.object(h,"generate",return_value={"text":"shared reply","cot":""}) as gen, mock.patch.object(bot.requests,"post") as post:
+        monkeypatch.setattr(bot,"CECI_SEEN",{})
+        monkeypatch.setattr(bot,"build_cross_chat_context",lambda *a,**kw:"")
+        monkeypatch.setattr(bot,"build_group_identity_hint",lambda *a,**kw:"")
+        monkeypatch.setattr(bot,"_hub_process_capabilities",lambda x:x)
+        reply=bot.call_claude("hi","", [{"role":"user","content":"hi"}],"",is_group=True,chat_id=cid,shared_update=update)
+        assert reply["text"]=="shared reply"
+        gen.assert_called_once()
+        assert gen.call_args.args[0]==update
+        post.assert_not_called()
+    executor=mock.Mock(return_value=(200,b'{"ok":true,"model_key":"home-model","text":"hello"}'))
+    assert h.generate(update,[{"role":"user","content":"hi"}],transport=executor)["text"]=="hello"
+    assert json.loads(executor.call_args.args[1])["chat_id"]==cid
+    no_call=mock.Mock()
+    assert h.select_update(**{**args,"group_ids":set()},transport=no_call) is None
+    assert h.select_update(**args,group_text=False,transport=no_call) is None
+    no_call.assert_not_called()
+    with pytest.raises(h.Refused):
+        h.select_update(**{**args,"private_group_ids":({cid} if kind=="big_group" else set())},transport=no_call)
+    with pytest.raises(h.Refused):
+        h.select_update(**args,transport=mock.Mock(return_value=(503,b'{}')))
