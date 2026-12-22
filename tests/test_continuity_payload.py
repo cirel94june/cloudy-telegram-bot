@@ -207,3 +207,22 @@ def test_bad_span_cannot_be_acknowledged(setup,bad_span):
     proof=cd.Delivery(receipt,CONTEXT)
     assert not proof.payload({"system":CONTEXT},"anthropic")
     assert not proof.acknowledge(mock.Mock())
+
+
+def test_distinct_chats_recall_concurrently_without_crossing_receipts(setup):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    simultaneous = Barrier(2)
+    def network(_message, *, chat_id, **kwargs):
+        simultaneous.wait(timeout=2)
+        return f"synthetic-{chat_id}", "", {"delivery_token": f"token-{chat_id}"}
+    with mock.patch.object(bot, "_hub_get_context_network", side_effect=network):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(bot.hub_get_context, "synthetic", chat_id=OWNER,
+                              chat_type="private", include_ack=True)
+            two = pool.submit(bot.hub_get_context, "synthetic", chat_id=GROUP,
+                              chat_type="private_group", include_ack=True)
+            p, g = one.result(timeout=5), two.result(timeout=5)
+    assert p[0] == f"synthetic-{OWNER}" and p[2]["delivery_token"] == f"token-{OWNER}"
+    assert g[0] == f"synthetic-{GROUP}" and g[2]["delivery_token"] == f"token-{GROUP}"
+    assert not bot.HUB_CONTEXT_STATE["active"]
