@@ -281,7 +281,7 @@ def _hub_process_capabilities(text):
 
 
 HUB_CONTEXT_STATE_LOCK = Lock()
-HUB_CONTEXT_STATE = {"busy": False}
+HUB_CONTEXT_STATE = {"active": set()}
 
 
 def _hub_get_context_network(user_message, recent_messages=None, chat_id="", chat_type="", background=False):
@@ -396,12 +396,16 @@ def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type=""
         note("unconfigured")
         return (None, "", None) if include_ack else (None, "")
 
+    # Other chats and background work must not suppress this foreground recall.
+    # Bound outstanding HTTP workers, including timed-out ones until they exit.
+    scope = (str(chat_id), bool(background))
     with HUB_CONTEXT_STATE_LOCK:
-        if HUB_CONTEXT_STATE["busy"]:
+        active = HUB_CONTEXT_STATE.setdefault("active", set())
+        if scope in active or len(active) >= 4:
             note("busy")
-            print(f"[HUB-WARN] context already in flight; skip recall for chat={chat_id}")
+            print("[HUB-WARN] context scope already in flight or capacity reached; skip recall")
             return (None, "", None) if include_ack else (None, "")
-        HUB_CONTEXT_STATE["busy"] = True
+        active.add(scope)
 
     note("request")
     result_box = {}
@@ -428,10 +432,17 @@ def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type=""
             print(f"[HUB-ERROR] bounded context worker failed chat={chat_id}: {exc}")
         finally:
             with HUB_CONTEXT_STATE_LOCK:
-                HUB_CONTEXT_STATE["busy"] = False
+                HUB_CONTEXT_STATE["active"].discard(scope)
 
-    worker = Thread(target=_worker, daemon=True)
-    worker.start()
+    try:
+        worker = Thread(target=_worker, daemon=True)
+        worker.start()
+    except Exception as exc:
+        with HUB_CONTEXT_STATE_LOCK:
+            HUB_CONTEXT_STATE["active"].discard(scope)
+        note("worker_error")
+        print(f"[HUB-WARN] context worker unavailable: {type(exc).__name__}")
+        return (None, "", None) if include_ack else (None, "")
     worker.join(timeout=8)
 
     if worker.is_alive():
