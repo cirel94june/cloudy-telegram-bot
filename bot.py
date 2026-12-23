@@ -2191,7 +2191,14 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
             # A decline or malformed choice never reaches capability/action processing.
             body = home_tools.strip_untrusted_actions(body)
             return {"text": body if decision == "accepted" else "[SKIP]", "cot": ""}
-        return {"text": _process_caps(reply.get("text", "")), "cot": reply.get("cot", "")}
+        visible, selected_notes = _member_note_extract(reply.get("text", ""))
+        visible = _process_caps(visible)
+        # Do not send private note text through the obsolete generic capability
+        # endpoint (which did not bind a chat scene). The actual delivery path
+        # below authenticates the owner and waits for the Telegram send receipt.
+        if visible and selected_notes and not external_data and _member_note_allowed(chat_id):
+            visible += "\n" + "\n".join(f"[MEMORY:{note}]" for note in selected_notes)
+        return {"text": visible, "cot": reply.get("cot", "")}
 
     # 构建跨聊天上下文（记忆互通的核心）
     cross_chat = build_cross_chat_context(chat_id)
@@ -2281,6 +2288,10 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
 {PROMPT_RULES}
 """
 
+    if not is_group and _member_note_allowed(chat_id):
+        system_prompt += ("\n【个人记忆】如果这轮自然想记住一件重要的事，可以在正常回复末尾另起一行写"
+                          "[MEMORY:内容]。每轮最多3条，每条200字内，只记你自己的经历或有根据的事实，"
+                          "不把猜测或虚构当真；不需要时不要写。记忆由系统核实保存，别提前宣称成功。")
     if CECI_ID:
         system_prompt += owner_dm.prompt_hint(USER_NAME)
     if shared_update is None:
@@ -3177,6 +3188,94 @@ def generate_daily_summary(chat_id, history):
     return _clean_internal_text(_call_ai_simple(prompt) or "")[:1800]
 
 
+# Member-selected private notes use the existing Hub REST endpoint, not a
+# model-driven historical extraction job. Only the owner direct chat may write.
+_MEMBER_NOTE_PATTERN = re.compile(r'(?i)\[\s*(?:MEMORY|记住)\s*[:：]\s*([^\[\]\r\n]+)\]')
+_MEMBER_NOTE_ANY = re.compile(r'(?is)\[\s*(?:MEMORY|记住)\s*[:：].*$')
+_MEMBER_NOTE_SLOT = BoundedSemaphore(1)
+_MEMBER_NOTE_LOCK = Lock()
+_MEMBER_NOTE_RECENT = {}
+
+
+def _member_note_allowed(chat_id, sender_id=None, *, sender_is_bot=False):
+    owner = str(CECI_ID or "").strip()
+    return bool(owner and owner.isdigit() and str(chat_id) == owner
+                and (sender_id is None or str(sender_id) == owner)
+                and not sender_is_bot and MEMORY_HUB_URL and MEMORY_HUB_SECRET and AI_ID)
+
+
+def _member_note_extract(reply):
+    # Only a standalone trailing command counts. Strip action text in all
+    # windows, even where the model may not execute it.
+    text = str(reply or "")
+    notes = []
+    lines = text.splitlines()
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        match = _MEMBER_NOTE_PATTERN.fullmatch(line.strip())
+        if not match:
+            break
+        note = match.group(1).strip()
+        if note and len(note) <= 1000:
+            notes.insert(0, note)
+    unique = list(dict.fromkeys(notes))[:3]
+    return _MEMBER_NOTE_ANY.sub("", text).strip(), unique
+
+
+def _member_note_write(chat_id, sender_id, message_id, notes):
+    if not notes or not _member_note_allowed(chat_id, sender_id):
+        return
+    if not _MEMBER_NOTE_SLOT.acquire(blocking=False):
+        _send_memory_notify(chat_id, "", "有私人记忆未获保存确认（记忆库忙）")
+        return
+    saved = failed = 0
+    try:
+        for index, content in enumerate(notes[:3]):
+            digest = re.sub(r'[\W_]+', '', content).lower()
+            if not digest:
+                continue
+            now = time.time()
+            with _MEMBER_NOTE_LOCK:
+                for old in [k for k, ts in _MEMBER_NOTE_RECENT.items() if ts < now - 86400]:
+                    _MEMBER_NOTE_RECENT.pop(old, None)
+                if digest in _MEMBER_NOTE_RECENT:
+                    continue
+                if len(_MEMBER_NOTE_RECENT) >= 1000:
+                    failed += 1
+                    continue
+                # Reserve even on an ambiguous response: do not burn repeat requests.
+                _MEMBER_NOTE_RECENT[digest] = now
+            try:
+                result = requests.post(
+                    MEMORY_HUB_URL.rstrip("/") + "/api/memory/remember",
+                    headers=_hub_headers(),
+                    json={"content": content, "layer": "private", "owner_ai": AI_ID,
+                          "source_ai": AI_ID, "source_platform": "telegram", "room": "social",
+                          "importance": 0.5,
+                          "client_request_id": f"tg-member-note-{AI_ID}-{chat_id}-{message_id}-{index}"},
+                    timeout=12, allow_redirects=False,
+                )
+                data = result.json() if result.status_code == 200 else {}
+                if isinstance(data, dict) and data.get("id") and data.get("status") in ("created", "dedup_skipped"):
+                    saved += 1
+                else:
+                    failed += 1
+            except Exception:
+                # No automatic POST retry: the old REST interface does not
+                # guarantee request-key idempotency on an uncertain result.
+                failed += 1
+        notices = []
+        if saved:
+            notices.append(f"💾 已确认 {saved} 条个人记忆")
+        if failed:
+            notices.append(f"{failed} 条个人记忆未获保存确认")
+        if notices:
+            _send_memory_notify(chat_id, "", "；".join(notices))
+    finally:
+        _MEMBER_NOTE_SLOT.release()
+
+
 def hub_remember_daily_summary(chat_id, summary):
     if not summary or not MEMORY_HUB_URL or not MEMORY_HUB_SECRET or not AI_ID:
         return False
@@ -4039,6 +4138,9 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
                     _save_window_history(history, chat_id, thread_id)
                     return
 
+        reply, member_notes = _member_note_extract(reply)
+        if borrowed_from_home or not _member_note_allowed(chat_id, sender_id, sender_is_bot=sender_is_bot):
+            member_notes = []
         reply = _sanitize_model_visible_reply(reply)
         if image_reply_optional and reply.strip().upper() == "[SKIP]":
             _save_window_history(history, chat_id, thread_id)
@@ -4099,6 +4201,9 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
             reply_to_message_id=reply_id,
         )
         LAST_SPOKE[chat_id] = time.time()
+        if member_notes:
+            Thread(target=_member_note_write,
+                   args=(chat_id, sender_id, msg_id, member_notes), daemon=True).start()
 
         # Persist delivered text in the background for future cold-start recovery.
         Thread(
