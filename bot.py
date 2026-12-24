@@ -29,6 +29,7 @@ from hub_window import WindowRecovery
 import lock_guard
 import owner_dm
 import home_tools
+import tg_draw
 import home_shared
 import home_sync
 import image_reply_policy
@@ -2168,7 +2169,7 @@ def _cache_marker_rejected(resp, body, api_base=""):
 
 
 def call_claude(user_content, memory, history, current_user_time, is_group=False, chat_id="",
-                external_data=False, image_reply_optional=False, shared_update=None, continuity_probe=None, member_search_scope=False):
+                external_data=False, image_reply_optional=False, shared_update=None, continuity_probe=None, member_search_scope=False, draw_scope=None):
     """调用 AI API，支持 Anthropic 和 OpenAI 两种格式"""
     # 带着回家借来的外部资料时：回复里的 [记住:] / [更新状态:] 不交给 Hub，只删掉（home_tools.py）
     _process_caps = home_tools.strip_untrusted_actions if external_data else _hub_process_capabilities
@@ -2189,11 +2190,17 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
             body, decision = image_reply_policy.choose_reply(reply.get("text"))
             print(f"[IMAGE-DECISION] chat={chat_id} decision={decision}", flush=True)
             # A decline or malformed choice never reaches capability/action processing.
-            body = home_tools.strip_untrusted_actions(_member_search_extract(body)[0])
+            body = tg_draw.strip(home_tools.strip_untrusted_actions(_member_search_extract(body)[0]))
             return {"text": body if decision == "accepted" else "[SKIP]", "cot": ""}
-        search_text, member_command = _member_search_extract(reply.get("text", ""))
+        draw_text, draw_command = tg_draw.extract(reply.get("text", ""))
+        draw_command = draw_command if draw_scope and not external_data else None
+        search_text, member_command = _member_search_extract(draw_text)
         visible, selected_notes = _member_note_extract(search_text)
         member_command = member_command if member_search_scope and not external_data else ""
+        if draw_command:
+            member_command = ""
+            selected_notes = []
+            visible = visible or "我来画一张。"
         if member_command:
             selected_notes = []
             visible = visible or "我先翻一下自己的记忆。"
@@ -2203,7 +2210,7 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
         # below authenticates the owner and waits for the Telegram send receipt.
         if visible and selected_notes and not external_data and _member_note_allowed(chat_id):
             visible += "\n" + "\n".join(f"[MEMORY:{note}]" for note in selected_notes)
-        return {"text": visible, "cot": _member_search_extract(reply.get("cot", ""))[0], "member_command": member_command}
+        return {"text": visible, "cot": tg_draw.strip(_member_search_extract(reply.get("cot", ""))[0]), "member_command": member_command, **({"draw_command": draw_command} if draw_command else {})}
 
     # 构建跨聊天上下文（记忆互通的核心）
     cross_chat = build_cross_chat_context(chat_id)
@@ -2313,6 +2320,8 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
     if shared_update is None:
         system_prompt += home_tools.prompt_hint(USER_NAME)  # 回家借工具（AnimalsHome docs/施工方案-bot出门.md）
     system_static, system_dynamic = _split_system_prompt(system_prompt, [identity_hint, time_awareness, memory, cross_chat])
+    if draw_scope and not external_data and not image_reply_optional:
+        system_dynamic = (system_dynamic or "") + tg_draw.hint(draw_scope)
     if pin_state_dynamic:
         system_dynamic = (system_dynamic or "【此刻的背景（每次都会变）】") + "\n" + pin_state_dynamic
     if image_reply_optional:
@@ -4000,13 +4009,31 @@ def send_telegram_voice(chat_id, text, reply_to_message_id=None):
 
 
 # ============ 后台处理 ============
+def _deliver_home_drawing(context,command,thread_id):
+    chat_id=context["chat_id"]
+    try:
+        data=tg_draw.generate(context,command)
+        sent=tg_draw.send_photo(TG_TOKEN,chat_id,context["message_id"],thread_id,data)
+        if not sent:
+            send_telegram(chat_id,"⚠️ 图已在家里相册，但 Telegram 发送未确认；没有重画。",reply_to_message_id=context["message_id"])
+            return
+        marker="［发送了自己画的图片，原图已存家里的相册］"
+        _record_delivered_agent_messages(chat_id,[sent],fallback_text=marker,thread_id=thread_id,
+                                         reply_to_message_id=context["message_id"])
+        LAST_SPOKE[chat_id]=time.time()
+    except tg_draw.DrawRefused as e:
+        send_telegram(chat_id,"⚠️ "+str(e),reply_to_message_id=context["message_id"])
+    except Exception:
+        print("[TG-DRAW] delivery result unconfirmed",flush=True)
+
+
 def process_message_background(text, chat_id, sender_name, msg_date=None,
                                 should_reply=True, msg_id=None,
                                 image_b64=None, image_mime=None, is_voice=False,
                                 directed_at_other=False,
                                 chat_type="", reply_reason="",
                                 sender_id="", sender_is_bot=False,
-                                reply_to_message_id=None, thread_id=None):
+                                reply_to_message_id=None, thread_id=None, draw_owner_text=None):
     # Also guard jobs already queued before a policy change.
     if is_voice:
         return
@@ -4133,6 +4160,9 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
             sender_id=sender_id,chat_kind=chat_type,message_id=msg_id,sender_is_bot=sender_is_bot,
             group_ids=set(PRIVATE_CHATS)|set(PROACTIVE_CHAT_IDS)|set(ALLOWED_IDS),
             private_group_ids=set(PRIVATE_CHATS),group_text=not (image_b64 or is_voice))
+        draw_scope = tg_draw.scope(owner_id=CECI_ID,chat_id=chat_id,sender_id=sender_id,message_id=msg_id,
+            chat_kind=chat_type,sender_is_bot=sender_is_bot,group_ids=set(PRIVATE_CHATS)|set(PROACTIVE_CHAT_IDS)|set(ALLOWED_IDS),
+            private_group_ids=set(PRIVATE_CHATS),direct_owner_text=draw_owner_text,directed_at_other=directed_at_other) if not image_b64 and not is_voice else None
         # Keep images format-neutral here; each API route converts them to its own protocol.
         if image_b64:
             current_context = build_model_messages(history, history_limit=1)
@@ -4145,11 +4175,13 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
             user_content.append({"type": "text", "text": api_text})
             reply = call_claude(user_content, memory, history, u_time, is_group=str(chat_id).startswith("-"), chat_id=chat_id, image_reply_optional=image_reply_optional, shared_update=shared_update, **continuity_kwargs)
         else:
-            reply = call_claude(formatted_input, memory, history, u_time, is_group=str(chat_id).startswith("-"), chat_id=chat_id, shared_update=shared_update, member_search_scope=(not is_voice and _member_search_allowed(chat_id,sender_id,sender_is_bot=sender_is_bot)), **continuity_kwargs)
+            reply = call_claude(formatted_input, memory, history, u_time, is_group=str(chat_id).startswith("-"), chat_id=chat_id, shared_update=shared_update, member_search_scope=(not is_voice and _member_search_allowed(chat_id,sender_id,sender_is_bot=sender_is_bot)), draw_scope=draw_scope, **continuity_kwargs)
 
         model_cot_text = ""
         member_command = ""
+        draw_command = None
         if isinstance(reply, dict):
+            draw_command = reply.get("draw_command")
             member_command = str(reply.get("member_command") or "")
             model_cot_text = str(reply.get("cot") or "").strip()
             reply = reply.get("text")
@@ -4161,6 +4193,7 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
         borrowed_from_home = bool(home_requests)
         if borrowed_from_home:
             member_command = ""
+            draw_command = None
         if home_requests:
             send_chat_action(chat_id, "typing")
             owner_asked = bool(CECI_ID) and str(sender_id) == str(CECI_ID)
@@ -4240,7 +4273,7 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
                     _save_window_history(history, chat_id, thread_id)
                     return
 
-        reply = _member_search_extract(reply)[0]
+        reply = tg_draw.strip(_member_search_extract(reply)[0])
         reply, member_notes = _member_note_extract(reply)
         if borrowed_from_home or not _member_note_allowed(chat_id, sender_id, sender_is_bot=sender_is_bot):
             member_notes = []
@@ -4304,6 +4337,8 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
             reply_to_message_id=reply_id,
         )
         LAST_SPOKE[chat_id] = time.time()
+        if draw_command and draw_scope and not borrowed_from_home:
+            Thread(target=_deliver_home_drawing,args=(draw_scope,draw_command,thread_id),daemon=True).start()
         if member_command and not borrowed_from_home and _member_search_allowed(chat_id,sender_id,sender_is_bot=sender_is_bot):
             Thread(target=_member_search_execute,args=(chat_id,sender_id,msg_id,member_command),daemon=True).start()
         if member_notes:
@@ -4448,6 +4483,7 @@ def _flush_pending(key):
         directed_at_other, last["chat_type"], reply_reason,
         last["sender_id"], last["sender_is_bot"],
         last["reply_to_message_id"], last.get("thread_id"),
+        "\n".join(m["draw_owner_text"] for m in msgs) if all(isinstance(m.get("draw_owner_text"),str) for m in msgs) else None,
     )
 
 
@@ -4459,7 +4495,7 @@ def _merge_timer(key):
 def enqueue_message(text, chat_id, sender_name, msg_date, should_reply, msg_id,
                     image_b64, image_mime, is_voice, directed_at_other,
                     chat_type, reply_reason, sender_id, sender_is_bot,
-                    reply_to_message_id, thread_id=None):
+                    reply_to_message_id, thread_id=None, draw_owner_text=None):
     """同一个人几秒内连发的文字消息攒起来一起处理，更像真人的阅读节奏。
     图片/语音/引用回复的消息不合并，但会先把攒着的消息冲出去，保证顺序。"""
     key = (str(chat_id), str(thread_id or ""), str(sender_id) or sender_name)
@@ -4471,7 +4507,7 @@ def enqueue_message(text, chat_id, sender_name, msg_date, should_reply, msg_id,
             text, chat_id, sender_name, msg_date, should_reply, msg_id,
             image_b64, image_mime, is_voice, directed_at_other,
             chat_type, reply_reason, sender_id, sender_is_bot,
-            reply_to_message_id, thread_id,
+            reply_to_message_id, thread_id, draw_owner_text,
         )
         return
     entry = {"text": text, "chat_id": chat_id, "sender_name": sender_name,
@@ -4479,7 +4515,7 @@ def enqueue_message(text, chat_id, sender_name, msg_date, should_reply, msg_id,
              "directed_at_other": directed_at_other, "chat_type": chat_type,
              "reply_reason": reply_reason, "sender_id": sender_id,
              "sender_is_bot": sender_is_bot, "reply_to_message_id": reply_to_message_id,
-             "thread_id": thread_id}
+             "thread_id": thread_id, "draw_owner_text": draw_owner_text}
     with MERGE_LOCK:
         item = PENDING_MERGE.get(key)
         if item:
@@ -4821,7 +4857,7 @@ def webhook():
     enqueue_message(user_text, chat_id, sender_name, msg_date, should_reply, msg_id,
                     image_b64, image_mime, is_voice, directed_at_other,
                     chat_type, reply_reason, sender_id, sender_is_bot,
-                    reply_to_message_id, _topic_thread_id(msg))
+                    reply_to_message_id, _topic_thread_id(msg), tg_draw.direct_text(msg))
     if not should_reply:
         maybe_proactive_post(chat_id)
     Thread(target=self_heal_webhook).start()
