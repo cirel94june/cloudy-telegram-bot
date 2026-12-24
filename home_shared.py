@@ -8,6 +8,9 @@ import json
 import os
 import re
 import time
+from collections import deque
+from contextlib import contextmanager
+from threading import Condition
 from urllib.parse import urlsplit
 
 import home_tools
@@ -18,6 +21,43 @@ MAX_BODY=512*1024
 
 class Refused(ValueError):
     pass
+
+# One process per animal: queue before the HTTP request, so the existing
+# 125-second HTTP deadline starts only when dispatch begins. The Home ledger
+# remains the authority across processes/deploys; never retry its refusal.
+_SHARED_WAIT_SECONDS=45
+_SHARED_MAX_OUTSTANDING=4  # one active + at most three waiting
+_SHARED_QUEUE=deque()
+_SHARED_CV=Condition()
+
+
+@contextmanager
+def _shared_dispatch_slot():
+    ticket=object()
+    with _SHARED_CV:
+        if len(_SHARED_QUEUE)>=_SHARED_MAX_OUTSTANDING:
+            raise Refused("共享口粮等待队列已满，本条未发送，也没有换粮")
+        _SHARED_QUEUE.append(ticket)
+        deadline=time.monotonic()+_SHARED_WAIT_SECONDS
+        try:
+            while _SHARED_QUEUE[0] is not ticket:
+                left=deadline-time.monotonic()
+                if left<=0:
+                    raise Refused("前一条共享回复用时较长，本条等待超时且未发送，也没有换粮")
+                _SHARED_CV.wait(left)
+            if time.monotonic()>deadline:
+                raise Refused("前一条共享回复用时较长，本条等待超时且未发送，也没有换粮")
+        except BaseException:
+            _SHARED_QUEUE.remove(ticket)
+            _SHARED_CV.notify_all()
+            raise
+    try:
+        yield
+    finally:
+        with _SHARED_CV:
+            _SHARED_QUEUE.remove(ticket)
+            _SHARED_CV.notify_all()
+
 
 def _id(value):
     text=str(value) if type(value) in (str,int) else ""
@@ -112,12 +152,13 @@ def generate(update,messages,*,transport=None):
         raise Refused("共享口粮消息格式不正确") from None
     if len(wire)>MAX_BODY:
         raise Refused("这次聊天内容太长，未发送共享请求")
-    try:
-        status,raw=(transport or home_tools._post)(base+"/api/outing/tg-shared-execute",
-                    wire,headers,time.monotonic()+TOTAL_SECONDS)
-        data=json.loads(raw)
-    except Exception:
-        raise Refused("共享口粮请求未确认，未自动重发") from None
+    with _shared_dispatch_slot():
+        try:
+            status,raw=(transport or home_tools._post)(base+"/api/outing/tg-shared-execute",
+                        wire,headers,time.monotonic()+TOTAL_SECONDS)
+            data=json.loads(raw)
+        except Exception:
+            raise Refused("共享口粮请求未确认，未自动重发") from None
     if status!=200:
         detail=data.get("detail") if isinstance(data,dict) else None
         if not isinstance(detail,str):
