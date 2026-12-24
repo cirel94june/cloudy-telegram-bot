@@ -21,7 +21,7 @@ def explicit_owner_draw(text):
     # does not grant the tool.
     lead=r"(?:请|帮(?:我|咪|小猫)|给(?:我|咪|小猫)|能不能|可不可以|可以|来|再|想看|please)\s*[^。！？!?\n]{0,20}?"
     addressed=r"^\s*(?:[👀😼🥺！!，,：:\s]|@[A-Za-z0-9_]+|狗蛋|狐狸|小克|Jasper|Lucien|Cloudy|咪咪|咪|你们|你)*"
-    return bool(re.search(lead+verb,text,re.I) or re.match(addressed+verb,text,re.I))
+    return bool(re.search(lead+verb,text,re.I) or re.match(addressed+r"(?:(?:现在|马上|立刻|这就)\s*)?"+verb,text,re.I))
 
 _TAG=re.compile(r"(?i)\[\s*(DRAW|SELFIE)\s*[:：]\s*([^\[\]\r\n]{1,1600})\]")
 _ANY_TAG=re.compile(r"(?i)\[\s*(?:DRAW|SELFIE)\s*[:：][^\]\r\n]*(?:\]|$)")
