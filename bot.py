@@ -2320,8 +2320,10 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
     if shared_update is None:
         system_prompt += home_tools.prompt_hint(USER_NAME)  # 回家借工具（AnimalsHome docs/施工方案-bot出门.md）
     system_static, system_dynamic = _split_system_prompt(system_prompt, [identity_hint, time_awareness, memory, cross_chat])
-    if draw_scope and not external_data and not image_reply_optional:
-        system_dynamic = (system_dynamic or "") + tg_draw.hint(draw_scope)
+    if not external_data and not image_reply_optional:
+        system_dynamic = (system_dynamic or "") + ("\n【绘画能力说明】Telegram 已接入家里的画图功能。即使本轮没有画图工具授权，也不要说 Telegram 不能画图。大群只有主人本轮明确要求画图才允许实际发起；普通聊天或询问能否画图，仅说明能力和使用条件，不生成图片。若本轮没有下方的画图操作提示，就不要输出画图动作、不要声称已画好；家里线路或额度仍以实际回执为准。")
+        if draw_scope:
+            system_dynamic += tg_draw.hint(draw_scope)
     if pin_state_dynamic:
         system_dynamic = (system_dynamic or "【此刻的背景（每次都会变）】") + "\n" + pin_state_dynamic
     if image_reply_optional:
