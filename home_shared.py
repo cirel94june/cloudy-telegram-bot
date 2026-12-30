@@ -18,6 +18,7 @@ import home_tools
 ID=re.compile(r"[1-9][0-9]{0,18}",re.ASCII)
 TOTAL_SECONDS=125
 MAX_BODY=512*1024
+MAX_IMAGE_BODY=16*1024*1024
 
 class Refused(ValueError):
     pass
@@ -139,19 +140,31 @@ def generate(update,messages,*,transport=None):
     group=(update["chat_kind"] in GROUP_KINDS and _group_id(update["chat_id"]) and _id(update["sender_id"]))
     if not (private or group) or not _id(update["message_id"]):
         raise Refused("共享口粮消息范围无效")
-    if not isinstance(messages,list) or not messages or any(
-            not isinstance(m,dict) or set(m)!={"role","content"} or
-            m["role"] not in ("system","user","assistant") or
-            not isinstance(m["content"],str) for m in messages):
-        raise Refused("共享口粮试用暂只支持文字")
+    if not isinstance(messages,list) or not messages:
+        raise Refused("共享口粮消息格式不正确")
+    images=False
+    for i,m in enumerate(messages):
+        if not isinstance(m,dict) or set(m)!={"role","content"} or m["role"] not in ("system","user","assistant"):
+            raise Refused("共享口粮消息格式不正确")
+        if isinstance(m["content"],str):continue
+        if i!=len(messages)-1 or m["role"]!="user" or not isinstance(m["content"],list):
+            raise Refused("共享口粮只接收本轮图片")
+        images=True
+        blocks=m["content"]
+        if not 2<=len(blocks)<=11 or sum(isinstance(b,dict) and b.get("type")=="text" for b in blocks)!=1:
+            raise Refused("共享口粮图片组格式不符合 Telegram 原生相册")
+        for b in blocks:
+            if not isinstance(b,dict) or not ((set(b)=={"type","text"} and b["type"]=="text" and isinstance(b["text"],str)) or
+              (set(b)=={"type","media_type","data"} and b["type"]=="_bot_image" and b["media_type"] in ("image/jpeg","image/png","image/webp") and isinstance(b["data"],str))):
+                raise Refused("共享口粮图片格式不支持")
     base,headers=_request_context()
     try:
         wire=json.dumps({**update,"messages":messages},ensure_ascii=False,
                         separators=(",",":"),allow_nan=False).encode("utf-8")
     except (ValueError,UnicodeError):
         raise Refused("共享口粮消息格式不正确") from None
-    if len(wire)>MAX_BODY:
-        raise Refused("这次聊天内容太长，未发送共享请求")
+    if len(wire)>(MAX_IMAGE_BODY if images else MAX_BODY):
+        raise Refused("这次图片或聊天内容太大，未发送共享请求")
     with _shared_dispatch_slot():
         try:
             status,raw=(transport or home_tools._post)(base+"/api/outing/tg-shared-execute",
@@ -170,7 +183,7 @@ def generate(update,messages,*,transport=None):
             "global_busy":"家庭共享请求正在忙","request_limit":"这次聊天超过共享保护限制",
             "payment_required":"上游口粮余额不足","rate_limited":"上游暂时限流",
             "timeout":"共享口粮超时，可能已产生上游消耗",
-            "model_or_endpoint_missing":"当前模型或接口不可用","authorization_failed":"家庭线路认证失败"}
+            "model_or_endpoint_missing":"当前模型或接口不可用","authorization_failed":"家庭线路认证失败","image_route_unsupported":"当前共享线路不支持图片","owner_image_required":"共享图片仅限主人当轮发送","image_count_or_size":"图片数量或体积超限","image_budget":"图文超过现有共享口粮单次保护限制","invalid_image_input":"图片格式不支持"}
         raise Refused(reasons.get(detail,"共享口粮暂不可用")+"；没有自动换粮")
     if (not isinstance(data,dict) or data.get("ok") is not True or
             not isinstance(data.get("text"),str) or not data["text"].strip() or
