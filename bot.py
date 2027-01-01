@@ -2391,7 +2391,7 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
     if shared_update is not None:
         if (is_group != (shared_update["chat_kind"] in home_shared.GROUP_KINDS)
                 or str(chat_id)!=shared_update["chat_id"] or bool(external_data)!=bool(shared_followup)
-                or image_reply_optional):
+                or (image_reply_optional and (external_data or not isinstance(user_content,list)))):
             raise home_shared.Refused("共享口粮仅支持当前真实会话")
         shared_messages = [{"role":"system","content":_plain_system(system_static,system_dynamic)}]+messages
         payload_verified = continuity_probe.payload({"messages": shared_messages}, "shared") if continuity_probe is not None else False
@@ -4216,7 +4216,7 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
         shared_update = home_shared.select_update(owner_id=CECI_ID,chat_id=chat_id,
             sender_id=sender_id,chat_kind=chat_type,message_id=msg_id,sender_is_bot=sender_is_bot,
             group_ids=set(PRIVATE_CHATS)|set(PROACTIVE_CHAT_IDS)|set(ALLOWED_IDS),
-            private_group_ids=set(PRIVATE_CHATS),group_text=not is_voice and (not image_b64 or (bool(CECI_ID) and str(sender_id)==str(CECI_ID) and not sender_is_bot)))
+            private_group_ids=set(PRIVATE_CHATS),group_text=not is_voice)
 
         # Keep images format-neutral here; each API route converts them to its own protocol.
         if image_b64:
