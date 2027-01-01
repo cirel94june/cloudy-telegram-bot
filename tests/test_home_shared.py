@@ -200,3 +200,19 @@ def test_call_claude_shared_tool_plan_not_executed_as_actions(monkeypatch):
         assert gen.call_args.kwargs["allow_tools"] is True
         caps.assert_not_called()
         post.assert_not_called()
+
+
+def test_configured_public_group_guest_image_can_decline_without_actions(monkeypatch):
+    for k,v in ENV.items():monkeypatch.setenv(k,v)
+    monkeypatch.setattr(bot,"CECI_SEEN",{})
+    monkeypatch.setattr(bot,"build_cross_chat_context",lambda *a,**kw:"")
+    monkeypatch.setattr(bot,"build_group_identity_hint",lambda *a,**kw:"")
+    u={"chat_kind":"big_group","chat_id":"-5678","sender_id":"2345","message_id":"5678"}
+    img=[{"type":"_bot_image","media_type":"image/jpeg","data":"YQ=="},{"type":"text","text":"图"}]
+    with mock.patch.object(h,"generate",return_value={"text":'{"interested":false,"basis":"none","reply":""}',"cot":""}) as gen, mock.patch.object(bot.requests,"post") as post:
+        reply=bot.call_claude(img,"",[{"role":"user","content":"图"}],"",is_group=True,
+                              chat_id=u["chat_id"],shared_update=u,image_reply_optional=True)
+        assert reply["text"]=="[SKIP]"
+        assert gen.call_args.kwargs["allow_tools"] is False
+        assert gen.call_args.args[1][-1]["content"][0]["type"]=="_bot_image"
+        post.assert_not_called()
