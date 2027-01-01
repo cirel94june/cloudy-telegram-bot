@@ -157,3 +157,46 @@ def test_group_selection_and_generation_preserve_chat_identity(monkeypatch,kind,
         h.select_update(**{**args,"private_group_ids":({cid} if kind=="big_group" else set())},transport=no_call)
     with pytest.raises(h.Refused):
         h.select_update(**args,transport=mock.Mock(return_value=(503,b'{}')))
+
+
+def test_shared_tool_continuation_receipt_and_no_hidden_tag(monkeypatch):
+    for k,v in ENV.items():monkeypatch.setenv(k,v)
+    u=selection()
+    messages=[{"role":"user","content":"查天气"}]
+    calls=[]
+    def transport(url,wire,headers,deadline):
+        body=json.loads(wire)
+        calls.append(body)
+        data={"ok":True,"model_key":"route-a","text":"结果 [回家:搜索:天气]"}
+        if "phase" not in body:
+            data["followup_receipt"]="signed-fixture"
+        return 200,json.dumps(data).encode()
+    first=h.generate(u,messages,allow_tools=True,transport=transport)
+    assert first["text"]=="结果"
+    assert first["_home_requests"]==[("search","天气")]
+    second=h.generate(u,messages,followup=first["_home_followup"],allow_tools=True,transport=transport)
+    assert second=={"text":"结果","cot":""}
+    assert calls[1]=={**u,"messages":messages,"phase":"tool_followup",
+        "expected_model_key":"route-a","followup_receipt":"signed-fixture"}
+    assert "_home_requests" not in h.generate(u,messages,transport=transport)
+    with pytest.raises(h.Refused):
+        h.generate(u,messages,followup=first["_home_followup"],transport=lambda *a:(
+            200,b'{"ok":true,"model_key":"changed","text":"result"}'))
+
+
+def test_call_claude_shared_tool_plan_not_executed_as_actions(monkeypatch):
+    for k,v in ENV.items():monkeypatch.setenv(k,v)
+    monkeypatch.setattr(bot,"CECI_SEEN",{})
+    monkeypatch.setattr(bot,"build_cross_chat_context",lambda *a,**kw:"")
+    monkeypatch.setattr(bot,"build_group_identity_hint",lambda *a,**kw:"")
+    caps=mock.Mock(side_effect=AssertionError("intermediate actions"))
+    monkeypatch.setattr(bot,"_hub_process_capabilities",caps)
+    u=selection()
+    fixture={"model_key":"route-a","followup_receipt":"signed-fixture"}
+    with mock.patch.object(h,"generate",return_value={"text":"[记住:不要执行]","cot":"",
+            "_home_requests":[("search","天气")],"_home_followup":fixture}) as gen, mock.patch.object(bot.requests,"post") as post:
+        reply=bot.call_claude("hi","",[{"role":"user","content":"hi"}],"",chat_id=u["chat_id"],shared_update=u)
+        assert reply["text"]=="" and reply["_home_followup"]==fixture
+        assert gen.call_args.kwargs["allow_tools"] is True
+        caps.assert_not_called()
+        post.assert_not_called()
