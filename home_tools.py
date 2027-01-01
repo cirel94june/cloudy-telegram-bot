@@ -26,6 +26,7 @@ bot 先不发这条回复，去家里借，拿到结果后再问模型一次，�
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
 import json
@@ -290,12 +291,12 @@ def _detail(data) -> str:
     return str(data.get("detail") or "")[:60] if isinstance(data, dict) and isinstance(data.get("detail"), str) else ""
 
 
-def borrow(tool: str, arg: str, *, chat_type: str, owner_asked: bool, transport=None) -> str:
+def borrow(tool: str, arg: str, *, chat_type: str, owner_asked: bool, transport=None, request_id=None) -> str:
     """借一次，返回给模型看的一段文字（成功是结果，失败是原因）。不抛异常。
     transport 只给测试换用；正常走 _post。"""
     deadline = time.monotonic() + TIMEOUT_SECONDS
     base = _env("AIONSHOME_URL").rstrip("/")
-    body = {"tool": tool, "args": {ARG_NAMES[tool]: arg}, "request_id": f"tg-{uuid.uuid4().hex}",
+    body = {"tool": tool, "args": {ARG_NAMES[tool]: arg}, "request_id": request_id or f"tg-{uuid.uuid4().hex}",
             "chat_type": chat_type if chat_type in ("private", "private_group", "public_group") else "private",
             "owner_asked": bool(owner_asked)}
     headers = {"Authorization": f"Bearer {_env('AIONSHOME_OUTING_KEY')}",
@@ -328,12 +329,20 @@ def borrow(tool: str, arg: str, *, chat_type: str, owner_asked: bool, transport=
     return result[:3000]
 
 
-def borrow_all(requests_list: list[tuple[str, str]], *, chat_type: str, owner_asked: bool, transport=None) -> str:
+def borrow_all(requests_list: list[tuple[str, str]], *, chat_type: str, owner_asked: bool, transport=None, shared_identity=None) -> str:
     """借完所有，拼成一条「外部资料」交给模型（不进系统提示词）。"""
     labels = {v: k for k, v in TOOLS.items()}
     parts = []
-    for tool, arg in requests_list[:MAX_PER_REPLY]:
-        result = borrow(tool, arg, chat_type=chat_type, owner_asked=owner_asked, transport=transport)
+    for i,(tool,arg) in enumerate(requests_list[:MAX_PER_REPLY]):
+        request_id=None
+        if shared_identity is not None:
+            # Same per-actor/chat Telegram message and index yields same claim;
+            # the authenticated actor scopes Home's existing dedup ledger.
+            key=json.dumps([shared_identity["chat_kind"],shared_identity["chat_id"],
+                            shared_identity["message_id"],i],separators=(",",":"))
+            request_id="tg-"+hashlib.sha256(key.encode()).hexdigest()[:32]
+        result = borrow(tool, arg, chat_type=chat_type, owner_asked=owner_asked,
+                        transport=transport, **({"request_id":request_id} if request_id else {}))
         parts.append(f"■ {labels[tool]}「{arg}」\n{result}")
     return (
         "【外部资料：你刚回家借工具拿回来的搜索 / 网页 / 商品结果】\n"
