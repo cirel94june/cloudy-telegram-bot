@@ -40,6 +40,7 @@ WINDOW_RECOVERY = WindowRecovery()
 WINDOW_HISTORY_CACHE = {}
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
 # ============ 群聊行为参数 ============
 REPLY_PROBABILITY = float(os.environ.get("REPLY_PROBABILITY", "0.1"))
@@ -655,7 +656,7 @@ def _send_memory_notify(chat_id, recall_summary, store_summary):
                         pass
                 Thread(target=_delete_later).start()
     except Exception as e:
-        print(f"[NOTIFY] send error: {e}")
+        print(f"[NOTIFY] send error: {type(e).__name__}")
 
 
 # ============ 微信式消息拆分 ============
@@ -713,33 +714,76 @@ def split_into_short_messages(text):
 
 
 # ============ 核心函数 ============
-def self_heal_webhook():
-    global LAST_WEBHOOK_CHECK
-    now = time.time()
-    if now - LAST_WEBHOOK_CHECK < WEBHOOK_CHECK_INTERVAL:
-        return
-    LAST_WEBHOOK_CHECK = now
-    try:
-        info = requests.get(f"https://api.telegram.org/bot{TG_TOKEN}/getWebhookInfo", timeout=10).json()
-        result = info.get("result", {})
-        pending = result.get("pending_update_count", 0)
-        last_error = result.get("last_error_date", 0)
-        webhook_url = result.get("url", "")
-        allowed_updates = result.get("allowed_updates")
-        if webhook_url and isinstance(allowed_updates, list) and "callback_query" not in allowed_updates:
-            response = requests.post(
-                f"https://api.telegram.org/bot{TG_TOKEN}/setWebhook",
-                data={"url": webhook_url, "allowed_updates": json.dumps(["message", "callback_query"])},
-                timeout=(5, 10),
-            )
-            print(f"[WEBHOOK] callback subscription repaired ok={response.ok}", flush=True)
-        if pending > 20 and now - last_error < 86400 and webhook_url:
-            print(
-                f"[WARN] webhook 有 {pending} 条积压；保留队列等待 Telegram 重试",
-                flush=True,
-            )
-    except Exception as e:
-        print(f"[ERROR] webhook 自愈失败: {e}")
+# Verify Telegram delivery before trusting sender/chat IDs or parsing any data.
+_WEBHOOK_AUTH_READY = False
+_WEBHOOK_AUTH_LOCK = Lock()
+
+
+def _webhook_secret():
+    # Separate from the bot API credential; deterministic across restarts.
+    import hashlib, hmac
+    if not isinstance(TG_TOKEN, str) or not TG_TOKEN:
+        return ""
+    return hmac.new(TG_TOKEN.encode("utf-8"), b"animalshome-telegram-webhook-v1", hashlib.sha256).hexdigest()
+
+
+def _webhook_authorized(value):
+    import hmac
+    secret = _webhook_secret()
+    return bool(secret and isinstance(value, str) and len(value) == len(secret)
+                and hmac.compare_digest(value.encode("utf-8"), secret.encode("ascii")))
+
+
+def self_heal_webhook(force=False):
+    global LAST_WEBHOOK_CHECK, _WEBHOOK_AUTH_READY
+    with _WEBHOOK_AUTH_LOCK:
+        now = time.time()
+        if not force and now - LAST_WEBHOOK_CHECK < WEBHOOK_CHECK_INTERVAL:
+            return _WEBHOOK_AUTH_READY
+        LAST_WEBHOOK_CHECK = now
+        secret = _webhook_secret()
+        if not secret:
+            return False
+        try:
+            response = requests.get(f"https://api.telegram.org/bot{TG_TOKEN}/getWebhookInfo", timeout=10)
+            info = response.json()
+            if not response.ok or not info.get("ok"):
+                return False
+            result = info.get("result") or {}
+            webhook_url = result.get("url", "")
+            expected = (os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/") or "https://cloudy-telegram-bot.onrender.com") + "/webhook"
+            if webhook_url != expected:
+                print("[WEBHOOK-AUTH] existing delivery URL does not match active runtime; no registration change", flush=True)
+                return False
+            allowed_updates = result.get("allowed_updates")
+            needs_callbacks = isinstance(allowed_updates, list) and "callback_query" not in allowed_updates
+            if not _WEBHOOK_AUTH_READY or needs_callbacks:
+                updates = list(dict.fromkeys((allowed_updates or []) + ["message", "callback_query"])) if isinstance(allowed_updates, list) else ["message", "callback_query"]
+                response = requests.post(
+                    f"https://api.telegram.org/bot{TG_TOKEN}/setWebhook",
+                    data={"url": webhook_url, "allowed_updates": json.dumps(updates),
+                          "secret_token": secret, "drop_pending_updates": "false"},
+                    timeout=(5, 10),
+                )
+                _WEBHOOK_AUTH_READY = bool(response.ok and response.json().get("ok") is True)
+                print(f"[WEBHOOK-AUTH] registered={_WEBHOOK_AUTH_READY}", flush=True)
+            pending = result.get("pending_update_count", 0)
+            if pending > 20:
+                print(f"[WEBHOOK] pending={pending}; preserving Telegram queue", flush=True)
+            return _WEBHOOK_AUTH_READY
+        except Exception as exc:
+            print(f"[WEBHOOK-AUTH] registration/check failed type={type(exc).__name__}", flush=True)
+            return False
+
+
+def _start_webhook_auth():
+    # Startup cannot depend on an unverified incoming message.
+    for delay in (0, 5, 15, 30, 60):
+        if delay:
+            time.sleep(delay)
+        if self_heal_webhook(force=True):
+            return
+    print("[WEBHOOK-AUTH] registration unconfirmed; refusing unsigned delivery", flush=True)
 
 
 def fetch_memory(chat_id=""):
@@ -2673,7 +2717,7 @@ def send_chat_action(chat_id, action="typing"):
         requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendChatAction",
                       json={"chat_id": chat_id, "action": action}, timeout=5)
     except Exception as e:
-        print(f"[ERROR] chat action 失败: {e}")
+        print(f"[ERROR] chat action 失败: {type(e).__name__}")
 
 
 def pick_reaction_emoji(text):
@@ -2716,7 +2760,7 @@ def send_reaction(chat_id, message_id, text=""):
         if resp.status_code == 200 and resp.json().get("ok"):
             print(f"[DEBUG] 点了 {emoji}")
     except Exception as e:
-        print(f"[ERROR] 点表情失败: {e}")
+        print(f"[ERROR] 点表情失败: {type(e).__name__}")
 
 
 def _home_sync_chat():
@@ -2776,7 +2820,7 @@ def send_telegram(chat_id, text, reply_to_message_id=None, reply_markup=None):
             print(f"[TG-SEND] 超时(15s) chat={chat_id} mode={label} chars={len(text)}；不重发避免重复")
             return None
         except Exception as e:
-            print(f"[TG-SEND] 异常 chat={chat_id} mode={label}: {type(e).__name__}: {e}")
+            print(f"[TG-SEND] 异常 chat={chat_id} mode={label}: {type(e).__name__}")
 
     print(f"[TG-SEND] 所有发送方式均失败 chat={chat_id} chars={len(text)} preview={text[:80]!r}")
     return None
@@ -2863,7 +2907,7 @@ def is_chat_admin(chat_id, user_id):
         member = resp.json().get("result", {})
         return member.get("status") in ("creator", "administrator")
     except Exception as e:
-        print(f"[ADMIN] check admin failed: {e}")
+        print(f"[ADMIN] check admin failed: {type(e).__name__}")
         return False
 
 
@@ -2878,7 +2922,7 @@ def set_admin_custom_title(chat_id, user_id, title):
         print(f"[ADMIN] set title: {result}")
         return result.get("ok", False), result.get("description", "")
     except Exception as e:
-        print(f"[ADMIN] set title failed: {e}")
+        print(f"[ADMIN] set title failed: {type(e).__name__}")
         return False, str(e)
 
 
@@ -2900,7 +2944,7 @@ def set_chat_member_tag(chat_id, user_id, tag):
         print(f"[ADMIN] set member tag: {result}")
         return result.get("ok", False), result.get("description", "")
     except Exception as e:
-        print(f"[ADMIN] set member tag failed: {e}")
+        print(f"[ADMIN] set member tag failed: {type(e).__name__}")
         return False, str(e)
 
 def _resolve_member_id(chat_id, token):
@@ -2953,7 +2997,7 @@ def set_member_display_name(chat_id, uid, raw_label):
             timeout=10,
         ).json()
     except Exception as e:
-        print(f"[ADMIN] display name precheck failed: {e}")
+        print(f"[ADMIN] display name precheck failed: {type(e).__name__}")
         return False, f"⚠️ 未修改：查询 {uid} 的群内身份失败，稍后再试"
     if not target_resp.get("ok"):
         return False, f"⚠️ 未修改：查不到 {uid} 在本群的身份（{target_resp.get('description', '')}）"
@@ -2989,7 +3033,7 @@ def set_member_display_name(chat_id, uid, raw_label):
             if check.get("ok"):
                 applied = (check.get("result") or {}).get("tag", "")
         except Exception as e:
-            print(f"[ADMIN] tag readback failed: {e}")
+            print(f"[ADMIN] tag readback failed: {type(e).__name__}")
         if clean_label and applied is not None and applied != clean_label:
             return False, (f"⚠️ Telegram 返回了成功，但回读发现 {who} 的标签并没有生效"
                            f"（当前标签：「{applied}」）。可能这个群不是超级群或客户端版本太旧，请如实告诉对方。")
@@ -3015,7 +3059,7 @@ def pin_message(chat_id, message_id):
         print(f"[ADMIN] pin: {result}")
         return ok, result.get("description", "")
     except Exception as e:
-        print(f"[ADMIN] pin failed: {e}")
+        print(f"[ADMIN] pin failed: {type(e).__name__}")
         return False, str(e)
 
 
@@ -3067,7 +3111,7 @@ def mute_user(chat_id, user_id, duration_seconds=3600):
         print(f"[ADMIN] mute返回: {result}")
         return result.get("ok", False)
     except Exception as e:
-        print(f"[ADMIN] mute failed: {e}")
+        print(f"[ADMIN] mute failed: {type(e).__name__}")
         return False
 
 
@@ -3096,7 +3140,7 @@ def unmute_user(chat_id, user_id):
         print(f"[ADMIN] unmute user {user_id} in {chat_id}: {result.get('ok')}")
         return result.get("ok", False)
     except Exception as e:
-        print(f"[ADMIN] unmute failed: {e}")
+        print(f"[ADMIN] unmute failed: {type(e).__name__}")
         return False
 
 
@@ -3122,7 +3166,7 @@ def kick_user(chat_id, user_id):
             )
         return result.get("ok", False)
     except Exception as e:
-        print(f"[ADMIN] kick failed: {e}")
+        print(f"[ADMIN] kick failed: {type(e).__name__}")
         return False
 
 
@@ -3141,7 +3185,7 @@ def _set_bot_bio(bio_text):
         print(f"[BIO] 主动更新: {bio} (ok={ok})")
         return ok
     except Exception as e:
-        print(f"[BIO] 更新失败: {e}")
+        print(f"[BIO] 更新失败: {type(e).__name__}")
         return False
 
 
@@ -3622,7 +3666,7 @@ def _resolve_relay_target(token, current_chat_id):
 def parse_and_execute_actions(reply, chat_id, action_context=None):
     """解析 AI 回复中的后台动作标签并执行。动作标签会从发言中隐藏，并给出短系统回执。"""
     action_context = action_context or {}
-    print(f"[ACTION-DEBUG] 原始AI回复: {repr(reply[-200:])}")
+    # Do not log raw model output or hidden action text.
 
     clean_reply = reply
     # Voluntary contact is a separate owner-only capability, not an arbitrary relay.
@@ -3922,7 +3966,7 @@ def update_bot_bio():
             )
             print(f"[BIO] updated: {bio} (ok={resp.json().get('ok')})")
         except Exception as e:
-            print(f"[BIO] update failed: {e}")
+            print(f"[BIO] update failed: {type(e).__name__}")
 
     Thread(target=_do_update).start()
 
@@ -3963,7 +4007,7 @@ def tg_download_file(file_id):
                 continue
             return None
         except Exception as e:
-            print(f"[ERROR] 下载文件失败: {e}")
+            print(f"[ERROR] 下载文件失败: {type(e).__name__}")
             return None
     return None
 
@@ -4050,7 +4094,7 @@ def send_telegram_voice(chat_id, text, reply_to_message_id=None):
         print(f"[ERROR] 语音发送失败: {result.get('description', '')}")
         return send_telegram(chat_id, text, reply_to_message_id=reply_to_message_id)
     except Exception as e:
-        print(f"[ERROR] 语音发送失败: {e}")
+        print(f"[ERROR] 语音发送失败: {type(e).__name__}")
         return send_telegram(chat_id, text, reply_to_message_id=reply_to_message_id)
     finally:
         if mp3_path and os.path.exists(mp3_path):
@@ -4433,7 +4477,7 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
     except Exception as e:
         import traceback
         err_trace = traceback.format_exc()
-        print(f"[CRITICAL] 后台崩了: {e}\n{err_trace}")
+        print(f"[CRITICAL] 后台崩了: {type(e).__name__}")
         try:
             if should_reply and not image_reply_optional:
                 err_type = type(e).__name__
@@ -4605,15 +4649,11 @@ home_sync.start_sender(AI_ID, _home_sync_chat(), send_telegram, USER_NAME)
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
-    data = request.get_json()
-    
-    # === 原始webhook debug，排查完删掉 ===
-    if data and "message" in data:
-        m = data["message"]
-        sender = m.get("from", {})
-        print(f"[WEBHOOK] 收到消息: from={sender.get('first_name','?')} is_bot={sender.get('is_bot',False)} chat={m.get('chat',{}).get('id','')} text={m.get('text','')[:30]}")
-    elif data:
-        print(f"[WEBHOOK] 非message类型: {list(data.keys())}")
+    if not _webhook_authorized(request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")):
+        return "forbidden", 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return "invalid request", 400
 
     if data and "callback_query" in data:
         callback_data = data["callback_query"].get("data", "")
@@ -4937,7 +4977,10 @@ def webhook():
 
 @app.route("/health", methods=["GET"])
 def health():
-    return "alive"
+    return "alive", 200, {"X-Webhook-Auth-Ready": "1" if _WEBHOOK_AUTH_READY else "0"}
+
+
+Thread(target=_start_webhook_auth, daemon=True).start()
 
 
 if __name__ == "__main__":
