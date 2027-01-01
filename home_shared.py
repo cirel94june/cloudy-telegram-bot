@@ -132,7 +132,7 @@ def select_update(*,owner_id,chat_id,sender_id,chat_kind,message_id,sender_is_bo
     return {"chat_kind":chat_kind,"chat_id":cid,"sender_id":sid,"message_id":_id(message_id)}
 
 
-def generate(update,messages,*,transport=None):
+def generate(update,messages,*,transport=None,allow_tools=False,followup=None):
     if not isinstance(update,dict) or set(update)!={"chat_kind","chat_id","sender_id","message_id"}:
         raise Refused("共享口粮消息身份缺失")
     private=(update["chat_kind"]=="private" and _id(update["chat_id"])
@@ -157,9 +157,16 @@ def generate(update,messages,*,transport=None):
             if not isinstance(b,dict) or not ((set(b)=={"type","text"} and b["type"]=="text" and isinstance(b["text"],str)) or
               (set(b)=={"type","media_type","data"} and b["type"]=="_bot_image" and b["media_type"] in ("image/jpeg","image/png","image/webp") and isinstance(b["data"],str))):
                 raise Refused("共享口粮图片格式不支持")
+    body={**update,"messages":messages}
+    if followup is not None:
+        if (not isinstance(followup,dict) or set(followup)!={"model_key","followup_receipt"} or
+                not all(isinstance(v,str) and v for v in followup.values())):
+            raise Refused("共享工具后续请求凭据缺失")
+        body.update(phase="tool_followup",expected_model_key=followup["model_key"],
+                    followup_receipt=followup["followup_receipt"])
     base,headers=_request_context()
     try:
-        wire=json.dumps({**update,"messages":messages},ensure_ascii=False,
+        wire=json.dumps(body,ensure_ascii=False,
                         separators=(",",":"),allow_nan=False).encode("utf-8")
     except (ValueError,UnicodeError):
         raise Refused("共享口粮消息格式不正确") from None
@@ -189,6 +196,15 @@ def generate(update,messages,*,transport=None):
             not isinstance(data.get("text"),str) or not data["text"].strip() or
             not isinstance(data.get("model_key"),str)):
         raise Refused("共享口粮返回异常，未自动重发")
-    # Keep existing visible-reply and memory processing in the caller, but
-    # never initiate a second home-tool round in this one-attempt pilot.
-    return {"text":home_tools.strip_tags(data["text"]),"cot":""}
+    if followup is not None and data["model_key"]!=followup["model_key"]:
+        raise Refused("工具后续线路不一致，未自动重发")
+    # Hidden tool tags are never returned as visible text. A server receipt is
+    # required to authorize the single followup on the same selected route.
+    reply={"text":home_tools.strip_tags(data["text"]),"cot":""}
+    receipt=data.get("followup_receipt")
+    if (allow_tools and followup is None and isinstance(receipt,str) and receipt):
+        requests=home_tools.find_requests(data["text"])
+        if requests:
+            reply.update(_home_requests=requests,_home_followup={
+                "model_key":data["model_key"],"followup_receipt":receipt})
+    return reply
