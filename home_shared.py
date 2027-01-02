@@ -176,9 +176,18 @@ def generate(update,messages,*,transport=None,allow_tools=False,followup=None):
         try:
             status,raw=(transport or home_tools._post)(base+"/api/outing/tg-shared-execute",
                         wire,headers,time.monotonic()+TOTAL_SECONDS)
-            data=json.loads(raw)
+        except home_tools._TooSlow:
+            raise Refused("共享口粮通信超时，未自动重发") from None
+        except home_tools._TooLarge:
+            raise Refused("共享口粮回执超出传输保护，未自动重发") from None
         except Exception:
             raise Refused("共享口粮请求未确认，未自动重发") from None
+        try:
+            data=json.loads(raw)
+        except (ValueError,UnicodeError):
+            if status in (502,503,504):
+                raise Refused("共享口粮服务或上游网关异常，未自动重发") from None
+            raise Refused("共享口粮回执格式异常，未自动重发") from None
     if status!=200:
         detail=data.get("detail") if isinstance(data,dict) else None
         if not isinstance(detail,str):
@@ -189,6 +198,7 @@ def generate(update,messages,*,transport=None,allow_tools=False,followup=None):
             "rate_limit":"共享口粮保护限制已达到","actor_busy":"这只动物还有共享请求未结束",
             "global_busy":"家庭共享请求正在忙","request_limit":"这次聊天超过共享保护限制",
             "payment_required":"上游口粮余额不足","rate_limited":"上游暂时限流",
+            "upstream_error":"上游口粮线路报错","invalid_response":"上游返回了无法解析的回复","unsupported_response":"上游返回格式不兼容","empty_response":"上游未返回正文","unsupported_encoding":"上游回复编码不兼容","response_too_large":"上游回复超过传输保护","transport_error":"Home 到上游口粮线路通信失败","address_refused":"上游地址未通过安全检查","redirect_refused":"上游要求跳转，已停止请求",
             "timeout":"共享口粮超时，可能已产生上游消耗",
             "model_or_endpoint_missing":"当前模型或接口不可用","authorization_failed":"家庭线路认证失败","image_route_unsupported":"当前共享线路不支持图片","owner_image_required":"共享图片仅限主人当轮发送","image_count_or_size":"图片数量或体积超限","image_budget":"图文超过现有共享口粮单次保护限制","invalid_image_input":"图片格式不支持"}
         raise Refused(reasons.get(detail,"共享口粮暂不可用")+"；没有自动换粮")
